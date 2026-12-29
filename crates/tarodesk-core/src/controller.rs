@@ -192,7 +192,10 @@ impl RemoteSession {
             .await
             {
                 let mut s = state.lock().unwrap();
-                if !matches!(s.status, SessionStateKind::Disconnected(_)) {
+                if !matches!(
+                    s.status,
+                    SessionStateKind::Disconnected(_) | SessionStateKind::Error(_)
+                ) {
                     s.status = SessionStateKind::Error(err.to_string());
                 }
                 drop(s);

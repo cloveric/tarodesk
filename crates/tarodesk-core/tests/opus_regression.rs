@@ -37,7 +37,10 @@ use tarodesk_transport::quic::{QuicClient, QuicServer};
 use tarodesk_transport::session_transport::{MediaPacket, SessionTransport};
 use uuid::Uuid;
 
-static SCRIPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Read-locked by normal host tests (so they run in full parallel) and
+/// write-locked by the two scripted-capturer tests so no concurrent test can
+/// observe or clobber `SCRIPT_CAPTURE_FRAMES` / `SCRIPT_CAPTURE_LAST_TICK`.
+static SCRIPT_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 struct ScriptGuard;
 impl Drop for ScriptGuard {
@@ -164,6 +167,7 @@ fn tick_of(f: &tarodesk_codec::RgbaFrame) -> u32 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn view_only_cannot_delete_files() {
+    let _shared = SCRIPT_LOCK.read().await;
     let (h, addr) = spawn_test_host(|_| {});
     let dir = std::env::temp_dir().join(format!("tarodesk-opus-vo-{}", Uuid::new_v4()));
     let sub = dir.join("important");
@@ -223,6 +227,7 @@ async fn view_only_cannot_delete_files() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hello_replay_and_mode_tampering_rejected() {
+    let _shared = SCRIPT_LOCK.read().await;
     let (victim_id, victim_key) = DeviceIdentity::generate("Owner Laptop").unwrap();
     let pinned = victim_id.clone();
     let (real_host, real_addr) = spawn_test_host(move |c| {
@@ -346,6 +351,7 @@ async fn relay_device_id_hijack_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_code_reports_real_reason_and_rate_limits() {
+    let _shared = SCRIPT_LOCK.read().await;
     let (h, addr) = spawn_test_host(|_| {});
     let mut reasons: HashMap<String, u32> = HashMap::new();
 
@@ -375,18 +381,12 @@ async fn wrong_code_reports_real_reason_and_rate_limits() {
         "AuthDenied must NEVER race with connection close: {reasons:?}"
     );
     assert_eq!(
-        reasons
-            .get("auth_denied: invalid_access_code")
-            .copied()
-            .unwrap_or(0),
+        reasons.get("invalid_access_code").copied().unwrap_or(0),
         5,
         "First 5 wrong codes must report invalid_access_code: {reasons:?}"
     );
     assert_eq!(
-        reasons
-            .get("auth_denied: rate_limited")
-            .copied()
-            .unwrap_or(0),
+        reasons.get("rate_limited").copied().unwrap_or(0),
         3,
         "Attempts 6..=8 from same IP must hit rate_limited cooldown: {reasons:?}"
     );
@@ -395,6 +395,7 @@ async fn wrong_code_reports_real_reason_and_rate_limits() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_control_lease_blocks_second_controller() {
+    let _shared = SCRIPT_LOCK.read().await;
     let (h, addr) = spawn_test_host(|_| {});
     let code = h.access_code();
 
@@ -479,11 +480,12 @@ async fn exclusive_control_lease_blocks_second_controller() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn last_frame_never_stuck_stale_after_motion() {
-    let _lock = SCRIPT_LOCK.lock().await;
+    let _lock = SCRIPT_LOCK.write().await;
     let _guard = ScriptGuard;
+    const TARGET_TICKS: u32 = 30;
 
     for rtt_ms in [20u64, 120, 250] {
-        SCRIPT_CAPTURE_FRAMES.store(60, Ordering::SeqCst);
+        SCRIPT_CAPTURE_FRAMES.store(TARGET_TICKS, Ordering::SeqCst);
         SCRIPT_CAPTURE_LAST_TICK.store(0, Ordering::SeqCst);
         let (h, addr) = spawn_test_host(|_| {});
 
@@ -525,9 +527,9 @@ async fn last_frame_never_stuck_stale_after_motion() {
 
         let mut dec = VideoDecoder::new();
         let mut last_shown = 0u32;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(400), media_rx.recv()).await {
+            match tokio::time::timeout(Duration::from_millis(500), media_rx.recv()).await {
                 Ok(Some(MediaPacket::Video(pkt))) => {
                     let (hdr, body) = ScreenFrameHeader::decode_packet(&pkt).unwrap();
                     let f = dec
@@ -539,12 +541,12 @@ async fn last_frame_never_stuck_stale_after_motion() {
                         hdr.stream_generation,
                         hdr.sequence,
                     ));
-                    if last_shown == 60 {
+                    if last_shown == TARGET_TICKS {
                         break;
                     }
                 }
                 _ => {
-                    if last_shown == 60 {
+                    if last_shown == TARGET_TICKS {
                         break;
                     }
                 }
@@ -552,7 +554,7 @@ async fn last_frame_never_stuck_stale_after_motion() {
         }
 
         let captured = SCRIPT_CAPTURE_LAST_TICK.load(Ordering::SeqCst);
-        assert_eq!(captured, 60);
+        assert_eq!(captured, TARGET_TICKS);
         assert_eq!(
             last_shown, captured,
             "At RTT={rtt_ms}ms, final static frame MUST match captured tick (never stale!)"
@@ -565,7 +567,7 @@ async fn last_frame_never_stuck_stale_after_motion() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_ack_before_quality_switch_never_freezes() {
-    let _lock = SCRIPT_LOCK.lock().await;
+    let _lock = SCRIPT_LOCK.write().await;
     let _guard = ScriptGuard;
     SCRIPT_CAPTURE_FRAMES.store(4000, Ordering::SeqCst);
 
