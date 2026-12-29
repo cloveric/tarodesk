@@ -104,6 +104,63 @@ pub fn verify_ed25519(public_key_b64: &str, message: &[u8], signature_b64: &str)
         .is_ok()
 }
 
+/// Deterministically derive the 9-digit numeric Device ID from a base64url-encoded
+/// 32-byte Ed25519 public key. Used by both peers and `tarodesk-relay` to prevent
+/// Device ID spoofing / hijacking.
+pub fn derive_device_id(public_key_b64: &str) -> anyhow::Result<String> {
+    let pub_bytes = URL_SAFE_NO_PAD
+        .decode(public_key_b64)
+        .map_err(|_| anyhow::anyhow!("invalid_public_key_b64"))?;
+    anyhow::ensure!(pub_bytes.len() == 32, "invalid_ed25519_key_len");
+    let hash = digest(&SHA256, &pub_bytes);
+    let bytes = hash.as_ref();
+    let num = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
+    let id_num = 100_000_000 + (num % 900_000_000);
+    Ok(format!("{:09}", id_num))
+}
+
+/// Deterministic cryptographic authentication transcript bound to BOTH peers'
+/// Ed25519 public keys, the current TLS 1.3 connection's exported keying
+/// material (`tarodesk-auth/v2`), both fresh nonces, the requested session
+/// mode, and `request_trust`. Prevents replay, cross-host forwarding, and
+/// ViewOnly -> Control mode tampering.
+#[allow(clippy::too_many_arguments)]
+pub fn auth_transcript(
+    role: &str,
+    host_public_key_b64: &str,
+    controller_public_key_b64: &str,
+    tls_binding: &[u8],
+    host_nonce: &str,
+    controller_nonce: &str,
+    mode: SessionMode,
+    request_trust: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"tarodesk-auth/v2|");
+    out.extend_from_slice(role.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(host_public_key_b64.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(controller_public_key_b64.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(URL_SAFE_NO_PAD.encode(tls_binding).as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(host_nonce.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(controller_nonce.as_bytes());
+    out.push(b'|');
+    let mode_tag = match mode {
+        SessionMode::Control => "control",
+        SessionMode::ViewOnly => "view_only",
+        SessionMode::FilesOnly => "files_only",
+        SessionMode::Terminal => "terminal",
+    };
+    out.extend_from_slice(mode_tag.as_bytes());
+    out.push(b'|');
+    out.push(if request_trust { b'1' } else { b'0' });
+    out
+}
+
 /// Format a user-supplied device ID by stripping spaces and dashes.
 pub fn normalize_device_id(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_digit()).collect()
@@ -327,6 +384,8 @@ pub enum ControlMessage {
         access_code: Option<String>,
         nonce: String,
         signature: String,
+        #[serde(default)]
+        supported_codecs: Vec<VideoCodec>,
         preferred_codec: Option<VideoCodec>,
         quality: QualityPreset,
         max_fps: u32,
@@ -359,6 +418,8 @@ pub enum ControlMessage {
         event: InputEvent,
     },
     FrameAck {
+        #[serde(default)]
+        stream_generation: u32,
         frame_sequence: u32,
         held_ms: Option<u64>,
     },
@@ -386,6 +447,14 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEvent {
+    /// Sent immediately by Host upon transport open to anchor mutual Ed25519
+    /// authentication to THIS exact TLS 1.3 connection and host identity.
+    ServerChallenge {
+        protocol_version: u16,
+        host_device_id: String,
+        host_public_key_b64: String,
+        host_nonce: String,
+    },
     Welcome {
         session_id: Uuid,
         capabilities: HostCapabilities,
@@ -394,6 +463,8 @@ pub enum HostEvent {
         active_codec: VideoCodec,
         quality: QualityPreset,
         encoder_impl: String,
+        #[serde(default)]
+        host_signature: String,
     },
     AuthPending {
         message: String,

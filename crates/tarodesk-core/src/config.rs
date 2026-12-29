@@ -159,7 +159,7 @@ impl Default for SecuritySettings {
             allow_file_transfer: true,
             allow_clipboard: true,
             allow_audio: false,
-            allow_terminal: true,
+            allow_terminal: false,
             local_takeover_mode: LocalTakeoverMode::Immediate,
             lock_on_disconnect: false,
             privacy_mode_default: false,
@@ -302,7 +302,21 @@ impl ConfigStore {
         let path = path.as_ref().to_path_buf();
         let mut config = if path.exists() {
             let text = std::fs::read_to_string(&path)?;
-            toml::from_str::<AppConfig>(&text).unwrap_or_default()
+            match toml::from_str::<AppConfig>(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    // Never silently overwrite a corrupt config (and its Ed25519 identity key):
+                    // preserve a timestamped backup copy first.
+                    let backup = path.with_extension(format!("toml.corrupt-{}", now_unix_ms()));
+                    let _ = std::fs::copy(&path, &backup);
+                    tracing::warn!(
+                        "Failed to parse config at {} ({err}); backed up to {}",
+                        path.display(),
+                        backup.display()
+                    );
+                    AppConfig::default()
+                }
+            }
         } else {
             AppConfig::default()
         };
@@ -344,7 +358,35 @@ impl ConfigStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(&self.config)?;
-        std::fs::write(&self.path, text)?;
+        let tmp_name = format!(
+            ".{}.tmp-{}-{}",
+            self.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id(),
+            now_unix_ms()
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, &self.path)?;
         Ok(())
     }
 

@@ -9,6 +9,7 @@
 
 use crate::{EncodedFrame, RgbaFrame};
 use anyhow::{Result, bail, ensure};
+use tarodesk_protocol::wire::{SCREEN_HEADER_BYTES, SCREEN_PACKET_LIMIT};
 use tarodesk_protocol::{QualityPreset, VideoCodec};
 
 pub const TILE_SIZE: u32 = 64;
@@ -98,67 +99,87 @@ impl TileEncoder {
             || self.height != frame.height
             || self.tile_hashes.len() != total_tiles;
 
-        if is_key {
-            self.width = frame.width;
-            self.height = frame.height;
-            self.tile_hashes.clear();
-            self.tile_hashes.resize(total_tiles, 0);
-            self.force_key = false;
-        }
+        let mut next_hashes = if is_key {
+            vec![0u64; total_tiles]
+        } else {
+            self.tile_hashes.clone()
+        };
 
-        self.scratch.clear();
+        let max_payload = SCREEN_PACKET_LIMIT - SCREEN_HEADER_BYTES;
+        let mut active_mask = self.color_mask;
+        let mut payload = Vec::new();
         let mut dirty_tiles = 0usize;
-        let stride = (frame.width as usize) * 4;
-        let mask = self.color_mask;
 
-        for ty in 0..rows {
-            let y0 = ty * (TILE_SIZE as usize);
-            let th = (frame.height as usize - y0).min(TILE_SIZE as usize);
-            for tx in 0..cols {
-                let x0 = tx * (TILE_SIZE as usize);
-                let tw = (frame.width as usize - x0).min(TILE_SIZE as usize);
-                let idx = ty * cols + tx;
-                let h = hash_tile(&frame.data, frame.width as usize, tx, ty, tw, th);
-                if !is_key && self.tile_hashes[idx] == h {
-                    continue;
-                }
-                self.tile_hashes[idx] = h;
-                dirty_tiles += 1;
+        // If a dense keyframe exceeds the wire packet ceiling, step down channel quantization
+        // so it still compresses below `SCREEN_PACKET_LIMIT` instead of silently failing.
+        for attempt in 0..3 {
+            self.scratch.clear();
+            dirty_tiles = 0;
+            let stride = (frame.width as usize) * 4;
+            for ty in 0..rows {
+                let y0 = ty * (TILE_SIZE as usize);
+                let th = (frame.height as usize - y0).min(TILE_SIZE as usize);
+                for tx in 0..cols {
+                    let x0 = tx * (TILE_SIZE as usize);
+                    let tw = (frame.width as usize - x0).min(TILE_SIZE as usize);
+                    let idx = ty * cols + tx;
+                    let h = hash_tile(&frame.data, frame.width as usize, tx, ty, tw, th);
+                    if !is_key && next_hashes[idx] == h {
+                        continue;
+                    }
+                    next_hashes[idx] = h;
+                    dirty_tiles += 1;
 
-                self.scratch.extend_from_slice(&(tx as u16).to_le_bytes());
-                self.scratch.extend_from_slice(&(ty as u16).to_le_bytes());
-                // Pack RGB24 (3 bytes per pixel; desktop capture is opaque alpha=255)
-                for row in 0..th {
-                    let start = (y0 + row) * stride + x0 * 4;
-                    let line = &frame.data[start..start + tw * 4];
-                    if mask == 0xFF {
-                        for px in line.as_chunks::<4>().0 {
-                            self.scratch.push(px[0]);
-                            self.scratch.push(px[1]);
-                            self.scratch.push(px[2]);
-                        }
-                    } else {
-                        for px in line.as_chunks::<4>().0 {
-                            self.scratch.push(px[0] & mask);
-                            self.scratch.push(px[1] & mask);
-                            self.scratch.push(px[2] & mask);
+                    self.scratch.extend_from_slice(&(tx as u16).to_le_bytes());
+                    self.scratch.extend_from_slice(&(ty as u16).to_le_bytes());
+                    for row in 0..th {
+                        let start = (y0 + row) * stride + x0 * 4;
+                        let line = &frame.data[start..start + tw * 4];
+                        if active_mask == 0xFF {
+                            for px in line.as_chunks::<4>().0 {
+                                self.scratch.push(px[0]);
+                                self.scratch.push(px[1]);
+                                self.scratch.push(px[2]);
+                            }
+                        } else {
+                            for px in line.as_chunks::<4>().0 {
+                                self.scratch.push(px[0] & active_mask);
+                                self.scratch.push(px[1] & active_mask);
+                                self.scratch.push(px[2] & active_mask);
+                            }
                         }
                     }
                 }
             }
+
+            payload.clear();
+            payload.extend_from_slice(&MAGIC);
+            payload.push(if is_key { 1 } else { 0 });
+            payload.push(if active_mask == 0xFF { 0 } else { 1 });
+            payload.extend_from_slice(&(frame.width as u16).to_le_bytes());
+            payload.extend_from_slice(&(frame.height as u16).to_le_bytes());
+            payload.extend_from_slice(&(dirty_tiles as u32).to_le_bytes());
+            if dirty_tiles > 0 {
+                let compressed = lz4_flex::compress_prepend_size(&self.scratch);
+                payload.extend_from_slice(&compressed);
+            }
+            if payload.len() <= max_payload {
+                break;
+            }
+            if attempt == 0 {
+                active_mask = 0xF0;
+            } else if attempt == 1 {
+                active_mask = 0xE0;
+            } else {
+                bail!("tile_frame_exceeds_packet_limit");
+            }
         }
 
-        let mut payload = Vec::with_capacity(16 + self.scratch.len() / 2);
-        payload.extend_from_slice(&MAGIC);
-        payload.push(if is_key { 1 } else { 0 });
-        payload.push(if mask == 0xFF { 0 } else { 1 });
-        payload.extend_from_slice(&(frame.width as u16).to_le_bytes());
-        payload.extend_from_slice(&(frame.height as u16).to_le_bytes());
-        payload.extend_from_slice(&(dirty_tiles as u32).to_le_bytes());
-        if dirty_tiles > 0 {
-            let compressed = lz4_flex::compress_prepend_size(&self.scratch);
-            payload.extend_from_slice(&compressed);
-        }
+        // Only commit hashes & clear force_key once encoding succeeded within wire bounds!
+        self.width = frame.width;
+        self.height = frame.height;
+        self.tile_hashes = next_hashes;
+        self.force_key = false;
 
         Ok(EncodedFrame {
             codec: VideoCodec::TileLz4,
@@ -168,7 +189,7 @@ impl TileEncoder {
             payload,
             dirty_tiles,
             total_tiles,
-            encoder_impl: if mask == 0xFF {
+            encoder_impl: if active_mask == 0xFF {
                 "TaroTile 4:4:4 Lossless"
             } else {
                 "TaroTile 4:4:4 Smooth"
@@ -239,10 +260,22 @@ impl TileDecoder {
         }
 
         if dirty_tiles > 0 {
-            let raw = lz4_flex::decompress_size_prepended(&payload[14..])
-                .map_err(|e| anyhow::anyhow!("tile_lz4_decompress: {e}"))?;
             let cols = width.div_ceil(TILE_SIZE) as usize;
             let rows = height.div_ceil(TILE_SIZE) as usize;
+            let total_tiles = cols * rows;
+            ensure!(dirty_tiles <= total_tiles, "tile_dirty_count_out_of_bounds");
+            // Bound uncompressed LZ4 allocation strictly by maximum possible tile bytes
+            // so a malicious prepended length header can never trigger OOM!
+            ensure!(payload.len() >= 18, "tile_lz4_header_truncated");
+            let declared_uncompressed =
+                u32::from_le_bytes(payload[14..18].try_into().unwrap()) as usize;
+            let max_uncompressed = (width as usize) * (height as usize) * 3 + total_tiles * 4;
+            ensure!(
+                declared_uncompressed <= max_uncompressed,
+                "tile_lz4_uncompressed_limit_exceeded"
+            );
+            let raw = lz4_flex::decompress_size_prepended(&payload[14..])
+                .map_err(|e| anyhow::anyhow!("tile_lz4_decompress: {e}"))?;
             let stride = (width as usize) * 4;
             let mut offset = 0usize;
 

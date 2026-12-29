@@ -16,12 +16,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tarodesk_codec::audio::decode_audio_f32;
-use tarodesk_codec::{RgbaFrame, VideoDecoder};
+use tarodesk_codec::{RgbaFrame, VideoDecoder, supported_decode_codecs};
 use tarodesk_platform::audio::AudioPlayer;
 use tarodesk_platform::clipboard::{ClipboardSync, hash_clipboard};
 use tarodesk_platform::now_unix_ms;
 use tarodesk_protocol::metrics::estimate_clock_offset_ms;
-use tarodesk_protocol::session::sign_ed25519;
+use tarodesk_protocol::session::{auth_transcript, derive_device_id, sign_ed25519, verify_ed25519};
 use tarodesk_protocol::{
     AccessPermission, AudioFrameHeader, AuthMode, ControlLease, ControlMessage, CursorShape,
     DEFAULT_HOST_PORT, DeviceIdentity, DisplayInfo, FileEntry, FileOp, HostCapabilities, HostEvent,
@@ -94,7 +94,7 @@ pub struct SessionViewState {
     pub audio_active: bool,
     pub privacy_active: bool,
     pub clipboard_sync: bool,
-    pub latest_frame: Option<RgbaFrame>,
+    pub latest_frame: Option<Arc<RgbaFrame>>,
     pub frame_version: u64,
     pub last_frame_seq: u32,
     pub metrics: PerformanceSnapshot,
@@ -141,11 +141,20 @@ impl SessionViewState {
     }
 }
 
+type RepaintSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+fn notify_repaint(slot: &RepaintSlot) {
+    if let Some(cb) = slot.lock().unwrap().as_ref().cloned() {
+        cb();
+    }
+}
+
 pub struct RemoteSession {
     pub id: Uuid,
     pub state: Arc<Mutex<SessionViewState>>,
     cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     download_targets: Arc<Mutex<HashMap<Uuid, PathBuf>>>,
+    repaint_cb: RepaintSlot,
     input_seq: std::sync::atomic::AtomicU32,
     stop_tx: watch::Sender<bool>,
 }
@@ -157,12 +166,14 @@ impl RemoteSession {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let (stop_tx, stop_rx) = watch::channel(false);
         let download_targets = Arc::new(Mutex::new(HashMap::new()));
+        let repaint_cb: RepaintSlot = Arc::new(Mutex::new(None));
 
         let session = Arc::new(Self {
             id,
             state: state.clone(),
             cmd_tx,
             download_targets: download_targets.clone(),
+            repaint_cb: repaint_cb.clone(),
             input_seq: std::sync::atomic::AtomicU32::new(1),
             stop_tx,
         });
@@ -175,6 +186,7 @@ impl RemoteSession {
                 state.clone(),
                 cmd_rx,
                 download_targets,
+                repaint_cb.clone(),
                 stop_rx,
             )
             .await
@@ -183,10 +195,18 @@ impl RemoteSession {
                 if !matches!(s.status, SessionStateKind::Disconnected(_)) {
                     s.status = SessionStateKind::Error(err.to_string());
                 }
+                drop(s);
+                notify_repaint(&repaint_cb);
             }
         });
 
         session
+    }
+
+    /// Register a GUI wakeup callback invoked immediately whenever a decoded
+    /// video frame or session state transition arrives (event-driven repaint).
+    pub fn set_repaint_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.repaint_cb.lock().unwrap() = Some(cb);
     }
 
     pub fn snapshot(&self) -> SessionViewState {
@@ -511,7 +531,9 @@ async fn connect_quic_direct(
     let conn = tokio::time::timeout(timeout_dur, client.connect(addr))
         .await
         .context("quic_connect_timeout")??;
-    let (ctrl_send, ctrl_recv) = conn.open_bi().await?;
+    let (ctrl_send, ctrl_recv) = tokio::time::timeout(timeout_dur, conn.accept_bi())
+        .await
+        .context("quic_control_stream_timeout")??;
     let transport = SessionTransport::from_quic(conn, ctrl_send, ctrl_recv);
     Ok((client, transport))
 }
@@ -620,6 +642,7 @@ async fn establish_transport(
     Ok((Some(client), tr, route, parsed.code))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     identity: DeviceIdentity,
     pkcs8: Vec<u8>,
@@ -627,6 +650,7 @@ async fn run_session(
     state: Arc<Mutex<SessionViewState>>,
     mut cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
     download_targets: Arc<Mutex<HashMap<Uuid, PathBuf>>>,
+    repaint_cb: RepaintSlot,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let (quic_client, transport, route, resolved_code) =
@@ -636,12 +660,55 @@ async fn run_session(
         mut ctrl_rx,
         media_tx: _unused_ctrl_media_tx,
         mut media_rx,
+        tls_binding,
         closer,
     } = transport;
 
+    // 1. Read Host's ServerChallenge to bind mutual Ed25519 authentication to
+    //    THIS exact host identity, TLS 1.3 keying material, and fresh nonces.
+    let challenge: HostEvent =
+        tokio::time::timeout(Duration::from_secs(10), ctrl_rx.recv_json()).await??;
+    let HostEvent::ServerChallenge {
+        protocol_version: host_proto,
+        host_device_id,
+        host_public_key_b64,
+        host_nonce,
+    } = challenge
+    else {
+        closer.close();
+        if let Some(c) = quic_client {
+            c.close();
+        }
+        bail!("expected_server_challenge");
+    };
+    if host_proto != PROTOCOL_VERSION {
+        closer.close();
+        if let Some(c) = quic_client {
+            c.close();
+        }
+        bail!("protocol_version_mismatch");
+    }
+    if derive_device_id(&host_public_key_b64).ok().as_deref() != Some(host_device_id.as_str()) {
+        closer.close();
+        if let Some(c) = quic_client {
+            c.close();
+        }
+        bail!("invalid_host_device_id");
+    }
+
     let nonce = Uuid::new_v4().to_string();
-    let signed_payload = format!("tarodesk-hello/v1|{}|{}", identity.device_id, nonce);
-    let signature = sign_ed25519(&pkcs8, signed_payload.as_bytes())?;
+    let client_transcript = auth_transcript(
+        "client",
+        &host_public_key_b64,
+        &identity.public_key_b64,
+        &tls_binding,
+        &host_nonce,
+        &nonce,
+        opts.mode,
+        opts.request_trust,
+    );
+    let signature = sign_ed25519(&pkcs8, &client_transcript)?;
+    let ctrl_pub_b64 = identity.public_key_b64.clone();
 
     ctrl_tx
         .send_json(&ControlMessage::Hello {
@@ -650,8 +717,9 @@ async fn run_session(
             mode: opts.mode,
             auth_mode: opts.auth_mode,
             access_code: resolved_code,
-            nonce,
+            nonce: nonce.clone(),
             signature,
+            supported_codecs: supported_decode_codecs(),
             preferred_codec: opts.preferred_codec,
             quality: opts.quality,
             max_fps: opts.max_fps,
@@ -661,16 +729,18 @@ async fn run_session(
         })
         .await?;
 
-    // Wait for Welcome (possibly preceded by AuthPending)
+    // 2. Wait for Welcome (possibly preceded by AuthPending) and verify Host's Ed25519 signature
     loop {
         let ev: HostEvent =
             tokio::time::timeout(Duration::from_secs(65), ctrl_rx.recv_json()).await??;
         match ev {
             HostEvent::AuthPending { message, .. } => {
                 state.lock().unwrap().status = SessionStateKind::WaitingApproval(message);
+                notify_repaint(&repaint_cb);
             }
             HostEvent::AuthDenied { reason } => {
                 state.lock().unwrap().status = SessionStateKind::Error(reason.clone());
+                notify_repaint(&repaint_cb);
                 closer.close();
                 if let Some(c) = quic_client {
                     c.close();
@@ -684,8 +754,29 @@ async fn run_session(
                 active_codec,
                 quality,
                 encoder_impl,
+                host_signature,
                 ..
             } => {
+                let host_transcript = auth_transcript(
+                    "host",
+                    &host_public_key_b64,
+                    &ctrl_pub_b64,
+                    &tls_binding,
+                    &host_nonce,
+                    &nonce,
+                    opts.mode,
+                    opts.request_trust,
+                );
+                if !verify_ed25519(&host_public_key_b64, &host_transcript, &host_signature) {
+                    state.lock().unwrap().status =
+                        SessionStateKind::Error("invalid_host_signature".into());
+                    notify_repaint(&repaint_cb);
+                    closer.close();
+                    if let Some(c) = quic_client {
+                        c.close();
+                    }
+                    bail!("invalid_host_signature");
+                }
                 let mut s = state.lock().unwrap();
                 s.host_name = capabilities.host_name.clone();
                 s.displays = capabilities.displays.clone();
@@ -697,6 +788,8 @@ async fn run_session(
                 s.status = SessionStateKind::Connected;
                 s.metrics.route = route;
                 s.metrics.encoder_impl = encoder_impl;
+                drop(s);
+                notify_repaint(&repaint_cb);
                 break;
             }
             _ => {}
@@ -733,10 +826,12 @@ async fn run_session(
     let metrics_rx = metrics.clone();
     let offset_rx = clock_offset_ms.clone();
     let ack_tx = internal_cmd_tx.clone();
+    let repaint_media = repaint_cb.clone();
     let mut stop_media = stop_rx.clone();
     let media_task = tokio::spawn(async move {
         let mut decoder = VideoDecoder::new();
-        let audio_player = AudioPlayer::open().ok();
+        let mut audio_player: Option<AudioPlayer> = None;
+        let mut audio_attempted = false;
 
         loop {
             tokio::select! {
@@ -780,13 +875,15 @@ async fn run_session(
                                         };
                                         {
                                             let mut s = state_rx.lock().unwrap();
-                                            s.latest_frame = Some(frame);
+                                            s.latest_frame = Some(Arc::new(frame));
                                             s.frame_version = s.frame_version.wrapping_add(1);
                                             s.last_frame_seq = hdr.sequence;
                                             s.active_codec = hdr.codec;
                                             s.metrics = snap;
                                         }
+                                        notify_repaint(&repaint_media);
                                         let _ = ack_tx.send(ControlMessage::FrameAck {
+                                            stream_generation: hdr.stream_generation,
                                             frame_sequence: hdr.sequence,
                                             held_ms: Some(held_ms),
                                         });
@@ -798,6 +895,10 @@ async fn run_session(
                             }
                         }
                         MediaPacket::Audio(packet) => {
+                            if !audio_attempted {
+                                audio_attempted = true;
+                                audio_player = AudioPlayer::open().ok();
+                            }
                             if let Some(player) = &audio_player
                                 && let Ok((hdr, body)) = AudioFrameHeader::decode_packet(&packet)
                                 && let Ok(samples) = decode_audio_f32(body, hdr.compressed)
@@ -984,10 +1085,12 @@ async fn run_session(
                     }
                     HostEvent::SessionEnded { reason } => {
                         state.lock().unwrap().status = SessionStateKind::Disconnected(reason);
+                        notify_repaint(&repaint_cb);
                         break;
                     }
                     _ => {}
                 }
+                notify_repaint(&repaint_cb);
             }
         }
     }
@@ -1022,6 +1125,7 @@ mod tests {
         cfg.security.host_enabled = true;
         cfg.security.allow_control = true;
         cfg.security.allow_file_transfer = true;
+        cfg.security.allow_terminal = true;
         cfg.network.lan_discovery = false;
 
         let host = HostService::new(host_id, host_pkcs8, cfg, true);
@@ -1216,6 +1320,7 @@ mod tests {
             ..AppConfig::default()
         };
         cfg.network.lan_discovery = false;
+        cfg.security.allow_terminal = true;
         cfg.network.tarobird_relay = TaroBirdRelayConfig {
             enabled: true,
             host: "127.0.0.1".into(),

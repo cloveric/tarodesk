@@ -110,9 +110,18 @@ impl VideoEncoder {
         self.fps = fps.clamp(5, 120);
         self.tile.set_quality(preset);
         #[cfg(target_os = "macos")]
-        {
-            self.vt = None;
+        if let Some(vt) = &mut self.vt {
+            vt.set_bitrate(preset.profile().bitrate);
         }
+    }
+
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        #[cfg(target_os = "macos")]
+        if let Some(vt) = &mut self.vt {
+            vt.set_bitrate(bitrate);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = bitrate;
     }
 
     pub fn force_keyframe(&mut self) {
@@ -123,9 +132,11 @@ impl VideoEncoder {
         }
     }
 
-    pub fn encode(&mut self, frame: &RgbaFrame, force_key: bool) -> Result<EncodedFrame> {
+    /// Encode a frame. Returns `Ok(None)` when the async hardware encoder
+    /// buffered a frame (caller simply skips without fabricating a fake Tile frame).
+    pub fn encode(&mut self, frame: &RgbaFrame, force_key: bool) -> Result<Option<EncodedFrame>> {
         match self.codec {
-            VideoCodec::RawRgba => Ok(EncodedFrame {
+            VideoCodec::RawRgba => Ok(Some(EncodedFrame {
                 codec: VideoCodec::RawRgba,
                 key: true,
                 width: frame.width,
@@ -134,7 +145,7 @@ impl VideoEncoder {
                 dirty_tiles: 1,
                 total_tiles: 1,
                 encoder_impl: "Raw RGBA",
-            }),
+            })),
             #[cfg(target_os = "macos")]
             VideoCodec::H264 => {
                 let need_new = self
@@ -155,14 +166,14 @@ impl VideoEncoder {
                                 "VideoToolbox H.264 init failed ({err}), falling back to TaroTile 4:4:4"
                             );
                             self.codec = VideoCodec::TileLz4;
-                            return self.tile.encode(frame, force_key);
+                            return self.tile.encode(frame, force_key).map(Some);
                         }
                     }
                 }
                 if let Some(vt) = &mut self.vt {
                     match vt.encode_rgba(&frame.data, frame.capture_ms, force_key) {
                         Ok(Some((key, annexb))) => {
-                            return Ok(EncodedFrame {
+                            return Ok(Some(EncodedFrame {
                                 codec: VideoCodec::H264,
                                 key,
                                 width: frame.width,
@@ -170,24 +181,11 @@ impl VideoEncoder {
                                 payload: annexb,
                                 dirty_tiles: 1,
                                 total_tiles: 1,
-                                encoder_impl: "VideoToolbox H.264 HW",
-                            });
+                                encoder_impl: "VideoToolbox H.264 HW (Async)",
+                            }));
                         }
                         Ok(None) => {
-                            // Encoder buffered/skipped; fall back to key tile if forced.
-                            if force_key {
-                                return self.tile.encode(frame, true);
-                            }
-                            return Ok(EncodedFrame {
-                                codec: VideoCodec::TileLz4,
-                                key: false,
-                                width: frame.width,
-                                height: frame.height,
-                                payload: tile::empty_delta_payload(frame.width, frame.height),
-                                dirty_tiles: 0,
-                                total_tiles: 1,
-                                encoder_impl: "VideoToolbox H.264 HW",
-                            });
+                            return Ok(None);
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -198,9 +196,9 @@ impl VideoEncoder {
                         }
                     }
                 }
-                self.tile.encode(frame, force_key)
+                self.tile.encode(frame, force_key).map(Some)
             }
-            _ => self.tile.encode(frame, force_key),
+            _ => self.tile.encode(frame, force_key).map(Some),
         }
     }
 }
@@ -281,14 +279,20 @@ impl VideoDecoder {
     }
 }
 
-/// Available codecs on this host platform.
+/// Available encode/decode codecs on this platform (ordered by preference:
+/// H.264 HW first when supported for smooth motion, TaroTile 4:4:4 everywhere).
 pub fn supported_codecs() -> Vec<VideoCodec> {
     #[cfg(target_os = "macos")]
     {
-        vec![VideoCodec::TileLz4, VideoCodec::H264]
+        vec![VideoCodec::H264, VideoCodec::TileLz4]
     }
     #[cfg(not(target_os = "macos"))]
     {
         vec![VideoCodec::TileLz4]
     }
+}
+
+/// Codecs this Controller can actually decode locally.
+pub fn supported_decode_codecs() -> Vec<VideoCodec> {
+    supported_codecs()
 }

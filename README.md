@@ -36,14 +36,14 @@
   - **Local-Takeover Protection**: Real OS input tap (`CGEventTap` stamped with TaroBird's source tag) detects when the human at the controlled computer touches the physical mouse/keyboard and immediately releases held keys and yields control.
   - **Crash-Safe Held-Key Journal**: Append-only recovery journal guarantees no stuck modifier keys (`Ctrl`/`Cmd`/`Shift`) or mouse buttons after an unclean disconnect.
   - **Smart Cross-OS Modifier Mapping & Shortcut Palettes**: Automatically translates `⌘ ↔ Ctrl` between macOS and Windows/Linux (`Command` vs `Physical` mode), plus OS-aware quick shortcuts (`⌘Tab`, `⌘Space`, `Alt+Tab`, `Win`, `Super`) and fractional-carry smooth scrolling.
-  - **Adaptive Pacing & Quality Profiles**: `Smooth (720p)` / `Balanced (1080p)` / `QHD (1440p)` / `Sharp (3K)` / `Ultra (4K)` with macroblock-safe sizing, dynamic flight window (`3..16`, stepping down `3→2→1` on congestion), and live telemetry HUD (FPS, E2E latency + p95, RTT, bitrate, route, drops).
-- **Hybrid 4:4:4 Text + Hardware H.264 Codecs**:
+  - **Adaptive Pacing & Quality Profiles**: `Smooth (720p)` / `Balanced (1080p)` / `QHD (1440p)` / `Sharp (3K)` / `Ultra (4K)` with macroblock-safe sizing, dynamic flight window (`3..16`, stepping down `3→2→1` on congestion, generation-scoped ACKs, latest-frame retention, and automatic stale-flight recovery), `LanGuard` bitrate & resolution-first ladder, and live telemetry HUD (FPS, E2E latency + p95, RTT, bitrate, route, drops).
+- **Hybrid Async Hardware H.264 + 4:4:4 Text Codecs**:
+  - **Async Hardware H.264 (`VideoToolbox`)**: Direct pure-Rust FFI to Apple VideoToolbox in non-blocking asynchronous zero-B-frame realtime mode (auto-selected on macOS↔macOS for smooth 60–120 fps motion with dynamic live bitrate stepping).
   - **TaroTile (`TileLz4`)**: 64×64 dirty-tile hashing + LZ4 compression. Zero chroma subsampling blur for razor-sharp code/terminal/CJK text, and **near-zero bandwidth** on idle screens.
-  - **Hardware H.264 (`VideoToolbox`)**: Direct pure-Rust FFI to Apple VideoToolbox in zero-B-frame realtime mode for smooth 60–120 fps motion.
-- **Native TaroBird Relay (mTLS) + Direct QUIC (TLS 1.3 + BBR)**:
-  - **Plug straight into your existing [`cloveric/tarobird-relay`](https://github.com/cloveric/tarobird-relay)** VPS! Speaks the exact `tarocub-relay-control-v4` / standby `pool-v1` / `data-v1` mTLS reverse tunnel + TLS ClientHello SNI passthrough (`tarobird://relay.example.com:443`) — end-to-end TLS 1.3 encrypted so the relay never sees plaintext.
+- **Native TaroBird Relay (mTLS + TURN UDP) + Direct QUIC (TLS 1.3 + BBR)**:
+  - **Plug straight into your existing [`cloveric/tarobird-relay`](https://github.com/cloveric/tarobird-relay)** VPS! Speaks the exact `tarocub-relay-control-v4` / standby `pool-v1` / `data-v1` mTLS reverse tunnel + TLS ClientHello SNI passthrough (`tarobird://relay.example.com:443`) + `screenUdp` TURN `ChannelData` QUIC-over-UDP adapter — end-to-end TLS 1.3 encrypted so the relay never sees plaintext.
   - Zero-config **LAN Auto-Discovery** & automatic **Tailscale (`100.64.0.0/10`)** detection with instant **QR Code / `tarobird://` & `tarodesk://` URI** sharing.
-  - One QUIC unidirectional stream per video frame on direct links, and strictly prioritized control-over-video multiplexed E2E TLS 1.3 over relays so keystrokes never queue behind frames.
+  - Parallel per-frame QUIC unidirectional streams on direct links, and 16 KiB mid-frame preemptable multiplexed E2E TLS 1.3 over TCP relays so mouse/keyboard preempts mid-frame without head-of-line input stalls.
   - Also ships `tarodesk-relay` supporting BOTH `--tarobird-config relay.json` (drop-in `tarobird-relay` mTLS mode) and zero-config 9-digit Device ID NAT-to-NAT `AttachBridge` + STUN/UDP.
 
 <a id="features"></a>
@@ -55,10 +55,10 @@
 | **Account-Free Pairing** | Deterministic 9-digit Device ID derived from Ed25519 keypair + rotating 6-digit Access Code, permanent unattended password, Trusted Devices (Ed25519 pinned), or Interactive Approval modal |
 | **Session Modes** | **Control** · **View Only** · **Files Only** · **Remote Terminal (PTY)** |
 | **Multi-Device Screen Wall** | Monitor live streams from multiple machines in an adaptive `1×1` / `2×2` / `3×3` GPU grid; click any tile to expand and take control |
-| **Dual-Pane File Transfer** | Browse local & remote directories side by side, create folders, upload and download chunked files with live progress |
-| **Interactive Remote Terminal** | Built-in low-bandwidth POSIX PTY / shell directly over the encrypted QUIC channel |
-| **System Audio & Clipboard** | Bidirectional loop-guarded clipboard sync + low-latency LZ4-PCM16 system audio streaming |
-| **Privacy & Security** | TLS 1.3 + Ed25519 mutual identity verification, SHA-256 certificate pinning, local takeover guard, remote lock screen, lock-on-disconnect, privacy screen toggle |
+| **Dual-Pane File Transfer** | Browse local & remote directories side by side, create folders, atomic `.tarodesk-part` uploads and chunked downloads with live progress (strictly gated by `Control`/`FilesOnly` permission) |
+| **Interactive Remote Terminal** | Built-in low-bandwidth POSIX PTY / shell directly over the encrypted QUIC channel (opt-in via `allow_terminal` security toggle) |
+| **Audio Input & Clipboard** | Bidirectional loop-guarded clipboard sync (Control permission only) + low-latency LZ4-PCM16 audio input streaming (microphone or virtual loopback device) |
+| **Hardened Security** | Mutual Ed25519 challenge-response bound to TLS 1.3 `export_keying_material`, SHA-256 cert pinning, per-IP brute-force rate limiting + auto-rotating access codes, exclusive global control lease, `0600` atomic config storage, local takeover guard, remote lock screen, lock-on-disconnect *(OS display-blanking privacy screen on roadmap)* |
 | **Network Doctor (`tarodesk doctor`)** | One-click diagnostics checking LAN interfaces, Tailscale mesh, UDP/QUIC bind, RFC 5389 STUN NAT mapping, relay RTT, permissions, displays, and codecs |
 | **AI-Native MCP Server (`tarodesk mcp`)** | Built-in JSON-RPC 2.0 Model Context Protocol server so Claude Code, Codex, or Antigravity can safely view and operate authorized machines |
 | **Bilingual Studio UI** | Dark & Light themes, automatic system CJK font rendering, full English & Simplified Chinese interface |

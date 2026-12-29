@@ -885,7 +885,7 @@ fn standard_cursors(class: &AnyClass) -> Vec<(CursorImage, &'static str)> {
 
 pub fn cursor_shape() -> &'static str {
     if MainThreadMarker::new().is_none() {
-        return "default";
+        return "embedded";
     }
     autoreleasepool(|_| {
         let class = objc2::class!(NSCursor);
@@ -1104,7 +1104,7 @@ impl MacScreenCapturer {
             let _: () = msg_send![&*config, setWidth: width as usize];
             let _: () = msg_send![&*config, setHeight: height as usize];
             let _: () = msg_send![&*config, setPixelFormat: 0x4247_5241u32]; // BGRA
-            let _: () = msg_send![&*config, setQueueDepth: 4isize];
+            let _: () = msg_send![&*config, setQueueDepth: 5isize];
             let _: () = msg_send![&*config, setShowsCursor: Bool::YES];
             let _: () = msg_send![&*config, setCapturesAudio: Bool::NO];
             let interval = CMTime {

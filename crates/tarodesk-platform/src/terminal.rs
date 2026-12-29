@@ -35,6 +35,7 @@ impl RemoteShell {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            #[allow(clippy::unnecessary_mut_passed)]
             let rc = unsafe {
                 libc::openpty(
                     &mut master,

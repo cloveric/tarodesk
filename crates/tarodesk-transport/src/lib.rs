@@ -10,6 +10,7 @@ pub mod quic;
 pub mod relay_client;
 pub mod session_transport;
 pub mod tarobird_relay;
+pub mod turn_quic;
 
 pub use cert::{TlsIdentity, cert_sha256_fingerprint};
 pub use discovery::{DiscoveredPeer, LanDiscovery, LocalNetworkInfo, detect_local_network};
@@ -31,3 +32,4 @@ pub use tarobird_relay::{
     TAROBIRD_DATA_ALPN, TAROBIRD_POOL_ALPN, TaroBirdRelayConfig, TaroBirdRelayStatus,
     TaroBirdRelayTunnel, pem_cert_fingerprint256,
 };
+pub use turn_quic::{TURN_CHANNEL_NUM, TURN_QUIC_MAX_MTU, TurnUdpSocket};

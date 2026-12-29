@@ -11,8 +11,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tarodesk_protocol::session::verify_ed25519;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tarodesk_protocol::session::{derive_device_id, verify_ed25519};
 use tarodesk_protocol::{RelayMessage, TargetPlatform};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -111,6 +111,38 @@ impl RendezvousHub {
                 timestamp_ms,
                 signature,
             } => {
+                // 1. Verify Device ID is cryptographically derived from `public_key_b64`
+                let derived = derive_device_id(&public_key_b64);
+                if derived.as_deref().ok() != Some(device_id.as_str()) {
+                    write_msg(
+                        &mut stream,
+                        &RelayMessage::RegisterAck {
+                            ok: false,
+                            observed_addr: peer.to_string(),
+                            reason: Some("device_id_key_mismatch".into()),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                // 2. Reject stale or far-future registration signatures (±120s window)
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if now_ms.abs_diff(timestamp_ms) > 120_000 {
+                    write_msg(
+                        &mut stream,
+                        &RelayMessage::RegisterAck {
+                            ok: false,
+                            observed_addr: peer.to_string(),
+                            reason: Some("stale_registration_timestamp".into()),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                // 3. Verify Ed25519 signature
                 let signed_text = format!("tarodesk-register/v1|{device_id}|{timestamp_ms}");
                 if !verify_ed25519(&public_key_b64, signed_text.as_bytes(), &signature) {
                     write_msg(
@@ -125,21 +157,41 @@ impl RendezvousHub {
                     return Ok(());
                 }
                 let (tx, mut rx) = mpsc::channel::<RelayMessage>(32);
-                {
+                let key_conflict = {
                     let mut s = self.state.lock().unwrap();
-                    s.hosts.insert(
-                        device_id.clone(),
-                        RegisteredHost {
-                            device_id: device_id.clone(),
-                            public_key_b64,
-                            host_name,
-                            platform,
-                            local_addrs,
-                            observed_addr: peer,
-                            tx,
-                            registered_at: Instant::now(),
+                    // 4. Refuse overwrite if an existing live Host owns this ID with a different key!
+                    if let Some(existing) = s.hosts.get(&device_id)
+                        && existing.public_key_b64 != public_key_b64
+                    {
+                        true
+                    } else {
+                        s.hosts.insert(
+                            device_id.clone(),
+                            RegisteredHost {
+                                device_id: device_id.clone(),
+                                public_key_b64,
+                                host_name,
+                                platform,
+                                local_addrs,
+                                observed_addr: peer,
+                                tx,
+                                registered_at: Instant::now(),
+                            },
+                        );
+                        false
+                    }
+                };
+                if key_conflict {
+                    write_msg(
+                        &mut stream,
+                        &RelayMessage::RegisterAck {
+                            ok: false,
+                            observed_addr: peer.to_string(),
+                            reason: Some("device_id_owned_by_another_key".into()),
                         },
-                    );
+                    )
+                    .await?;
+                    return Ok(());
                 }
                 write_msg(
                     &mut stream,

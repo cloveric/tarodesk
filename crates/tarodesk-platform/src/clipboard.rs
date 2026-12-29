@@ -1,7 +1,11 @@
-//! Cross-platform bidirectional clipboard sync with FNV-1a loop guard.
+//! Cross-platform bidirectional clipboard sync with FNV-1a loop guard and
+//! process-wide serialization (prevents concurrent NSPasteboard / Win32 OpenClipboard
+//! races across simultaneous sessions).
 
 use anyhow::Result;
 use std::sync::Mutex;
+
+static OS_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn hash_clipboard(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -13,7 +17,9 @@ pub fn hash_clipboard(text: &str) -> u64 {
 }
 
 pub struct ClipboardSync {
-    last_hash: Mutex<u64>,
+    /// `None` until the first poll seeds the baseline hash (lazy so sessions
+    /// with clipboard disabled never touch OS pasteboard APIs).
+    last_hash: Mutex<Option<u64>>,
 }
 
 impl Default for ClipboardSync {
@@ -24,13 +30,13 @@ impl Default for ClipboardSync {
 
 impl ClipboardSync {
     pub fn new() -> Self {
-        let initial = Self::read_raw().map(|s| hash_clipboard(&s)).unwrap_or(0);
         Self {
-            last_hash: Mutex::new(initial),
+            last_hash: Mutex::new(None),
         }
     }
 
     pub fn read_raw() -> Result<String> {
+        let _lock = OS_CLIPBOARD_LOCK.lock().unwrap();
         let mut cb = arboard::Clipboard::new()?;
         Ok(cb.get_text()?)
     }
@@ -43,11 +49,18 @@ impl ClipboardSync {
         }
         let h = hash_clipboard(&text);
         let mut guard = self.last_hash.lock().ok()?;
-        if *guard == h {
-            return None;
+        match *guard {
+            None => {
+                // First observation seeds baseline so connecting doesn't blast old clipboard text.
+                *guard = Some(h);
+                None
+            }
+            Some(prev) if prev == h => None,
+            Some(_) => {
+                *guard = Some(h);
+                Some((text, h))
+            }
         }
-        *guard = h;
-        Some((text, h))
     }
 
     /// Apply remote clipboard text and record its hash to prevent echo loops.
@@ -57,11 +70,12 @@ impl ClipboardSync {
         }
         {
             let mut guard = self.last_hash.lock().unwrap();
-            if *guard == hash {
+            if *guard == Some(hash) {
                 return Ok(());
             }
-            *guard = hash;
+            *guard = Some(hash);
         }
+        let _lock = OS_CLIPBOARD_LOCK.lock().unwrap();
         let mut cb = arboard::Clipboard::new()?;
         cb.set_text(text.to_string())?;
         Ok(())

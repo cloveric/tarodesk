@@ -29,7 +29,10 @@ use tarodesk_platform::{
     lock_host_screen, now_unix_ms, open_capturer, session_state, takeover_monitor_poll,
     takeover_monitor_start, takeover_monitor_stop,
 };
-use tarodesk_protocol::session::verify_ed25519;
+use tarodesk_protocol::quality::{
+    LanGuardReport, LanGuardState, RouteMode, adaptive_resolution_ladder, bitrate_budget,
+};
+use tarodesk_protocol::session::{auth_transcript, derive_device_id, sign_ed25519, verify_ed25519};
 use tarodesk_protocol::{
     AccessPermission, AudioFrameHeader, AuthMode, ControlLease, ControlMessage, CursorShape,
     DeviceIdentity, DiscoveryBeacon, DisplayInfo, FileEntry, FileOp, FlightController,
@@ -96,11 +99,67 @@ pub struct HostSnapshot {
     pub last_error: Option<String>,
 }
 
+#[derive(Default)]
+struct AuthRateLimiter {
+    per_ip: HashMap<String, (u32, u64)>,
+    consecutive_global_fails: u32,
+}
+
+impl AuthRateLimiter {
+    fn check_allowed(&self, ip: &str, now_ms: u64) -> Option<u64> {
+        let &(_, locked_until) = self.per_ip.get(ip)?;
+        if now_ms < locked_until {
+            Some(locked_until - now_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Record a failed credential attempt. Returns `true` when global brute-force
+    /// threshold is hit and the temporary access code should be auto-rotated.
+    fn record_failure(&mut self, ip: &str, now_ms: u64) -> bool {
+        let entry = self.per_ip.entry(ip.to_string()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        let cooldown_ms = match entry.0 {
+            0..=4 => 0,
+            5..=6 => 5_000,
+            7..=8 => 15_000,
+            _ => 60_000,
+        };
+        if cooldown_ms > 0 {
+            entry.1 = now_ms.saturating_add(cooldown_ms);
+        }
+        self.consecutive_global_fails = self.consecutive_global_fails.saturating_add(1);
+        if self.consecutive_global_fails >= 8 {
+            self.consecutive_global_fails = 0;
+            return true;
+        }
+        false
+    }
+
+    fn record_success(&mut self, ip: &str) {
+        self.per_ip.remove(ip);
+        self.consecutive_global_fails = 0;
+    }
+}
+
+fn peer_ip_key(remote_addr: &str) -> String {
+    if let Ok(sa) = remote_addr.parse::<SocketAddr>() {
+        return sa.ip().to_string();
+    }
+    remote_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| remote_addr.to_string())
+}
+
 struct HostInner {
     identity: DeviceIdentity,
     pkcs8: Vec<u8>,
     config: Mutex<AppConfig>,
     access_code: Mutex<(String, u64)>,
+    auth_limiter: Mutex<AuthRateLimiter>,
+    active_controller_session: Mutex<Option<Uuid>>,
     running: Mutex<bool>,
     listen_addr: Mutex<Option<SocketAddr>>,
     tls_identity: Mutex<Option<TlsIdentity>>,
@@ -153,6 +212,8 @@ impl HostService {
                 pkcs8,
                 config: Mutex::new(config),
                 access_code: Mutex::new((generate_access_code(), now_unix_ms())),
+                auth_limiter: Mutex::new(AuthRateLimiter::default()),
+                active_controller_session: Mutex::new(None),
                 running: Mutex::new(false),
                 listen_addr: Mutex::new(None),
                 tls_identity: Mutex::new(None),
@@ -376,7 +437,7 @@ impl HostService {
                                 Ok(conn) => {
                                     let remote = conn.remote_address();
                                     let route = RouteKind::classify_direct_ip(remote.ip());
-                                    match conn.accept_bi().await {
+                                    match conn.open_bi().await {
                                         Ok((ctrl_send, ctrl_recv)) => {
                                             let transport = SessionTransport::from_quic(conn, ctrl_send, ctrl_recv);
                                             if let Err(err) = handle_session(
@@ -604,6 +665,43 @@ impl HostService {
     }
 }
 
+fn negotiate_codec(preferred: Option<VideoCodec>, ctrl_supported: &[VideoCodec]) -> VideoCodec {
+    let host_supported = supported_codecs();
+    let peer_supported: Vec<VideoCodec> = if ctrl_supported.is_empty() {
+        vec![VideoCodec::TileLz4]
+    } else {
+        ctrl_supported.to_vec()
+    };
+    if let Some(c) = preferred
+        && host_supported.contains(&c)
+        && peer_supported.contains(&c)
+    {
+        return c;
+    }
+    // Auto mode: prefer the highest-priority codec supported by BOTH peers
+    // (VideoToolbox HW H.264 on macOS<->macOS, TaroTile 4:4:4 cross-platform).
+    for c in &host_supported {
+        if peer_supported.contains(c) {
+            return *c;
+        }
+    }
+    VideoCodec::TileLz4
+}
+
+async fn deny_and_close(
+    ctrl_tx: &mut ControlSender,
+    closer: tarodesk_transport::SessionCloser,
+    reason: &str,
+) {
+    let _ = ctrl_tx
+        .send_json(&HostEvent::AuthDenied {
+            reason: reason.to_string(),
+        })
+        .await;
+    ctrl_tx.flush_before_close().await;
+    closer.close();
+}
+
 async fn handle_session(
     inner: Arc<HostInner>,
     transport: SessionTransport,
@@ -615,8 +713,22 @@ async fn handle_session(
         mut ctrl_rx,
         media_tx,
         media_rx: _unused_host_media_rx,
+        tls_binding,
         closer,
     } = transport;
+
+    // 1. Send fresh ServerChallenge immediately so Controller's Ed25519 signature
+    //    is cryptographically bound to THIS host identity, TLS 1.3 channel binding,
+    //    fresh nonces, session mode, and trust flag (prevents replay & mode tampering).
+    let host_nonce = Uuid::new_v4().to_string();
+    ctrl_tx
+        .send_json(&HostEvent::ServerChallenge {
+            protocol_version: PROTOCOL_VERSION,
+            host_device_id: inner.identity.device_id.clone(),
+            host_public_key_b64: inner.identity.public_key_b64.clone(),
+            host_nonce: host_nonce.clone(),
+        })
+        .await?;
 
     let first: ControlMessage =
         tokio::time::timeout(Duration::from_secs(10), ctrl_rx.recv_json()).await??;
@@ -628,61 +740,55 @@ async fn handle_session(
         access_code,
         nonce,
         signature,
+        supported_codecs: ctrl_supported_codecs,
         preferred_codec,
         quality,
         max_fps,
         flight_capacity,
-        adaptive_resolution: _,
+        adaptive_resolution,
         request_trust,
     } = first
     else {
-        let _ = ctrl_tx
-            .send_json(&HostEvent::AuthDenied {
-                reason: "expected_hello".into(),
-            })
-            .await;
-        closer.close();
+        deny_and_close(&mut ctrl_tx, closer, "expected_hello").await;
         return Ok(());
     };
 
     if protocol_version != PROTOCOL_VERSION {
-        let _ = ctrl_tx
-            .send_json(&HostEvent::AuthDenied {
-                reason: "protocol_version_mismatch".into(),
-            })
-            .await;
-        closer.close();
+        deny_and_close(&mut ctrl_tx, closer, "protocol_version_mismatch").await;
         return Ok(());
     }
 
-    // Verify controller's Ed25519 identity signature
-    let signed_payload = format!("tarodesk-hello/v1|{}|{}", controller.device_id, nonce);
-    if !verify_ed25519(
+    // Verify controller.device_id matches deterministic SHA-256 derivation of its Ed25519 key
+    if derive_device_id(&controller.public_key_b64).ok().as_deref()
+        != Some(controller.device_id.as_str())
+    {
+        deny_and_close(&mut ctrl_tx, closer, "invalid_device_id").await;
+        return Ok(());
+    }
+
+    // Verify controller's Ed25519 signature over full TLS-channel-bound transcript
+    let client_transcript = auth_transcript(
+        "client",
+        &inner.identity.public_key_b64,
         &controller.public_key_b64,
-        signed_payload.as_bytes(),
-        &signature,
-    ) {
-        let _ = ctrl_tx
-            .send_json(&HostEvent::AuthDenied {
-                reason: "invalid_identity_signature".into(),
-            })
-            .await;
-        closer.close();
+        &tls_binding,
+        &host_nonce,
+        &nonce,
+        mode,
+        request_trust,
+    );
+    if !verify_ed25519(&controller.public_key_b64, &client_transcript, &signature) {
+        deny_and_close(&mut ctrl_tx, closer, "invalid_identity_signature").await;
         return Ok(());
     }
 
     let cfg = inner.config.lock().unwrap().clone();
     if !cfg.security.host_enabled {
-        let _ = ctrl_tx
-            .send_json(&HostEvent::AuthDenied {
-                reason: "host_sharing_disabled".into(),
-            })
-            .await;
-        closer.close();
+        deny_and_close(&mut ctrl_tx, closer, "host_sharing_disabled").await;
         return Ok(());
     }
 
-    // Authenticate via TrustedDevice, AccessCode, Permanent Password, or Interactive Approval
+    // Authenticate via TrustedDevice, rate-limited AccessCode/Password, or Interactive Approval
     let granted_perm = authenticate_controller(
         &inner,
         &cfg,
@@ -697,6 +803,7 @@ async fn handle_session(
     .await?;
 
     let Some(granted_permission) = granted_perm else {
+        ctrl_tx.flush_before_close().await;
         closer.close();
         return Ok(());
     };
@@ -708,9 +815,7 @@ async fn handle_session(
         .cloned()
         .unwrap_or_else(|| displays[0].clone());
 
-    let negotiated_codec = preferred_codec
-        .filter(|c| supported_codecs().contains(c))
-        .unwrap_or(VideoCodec::TileLz4);
+    let negotiated_codec = negotiate_codec(preferred_codec, &ctrl_supported_codecs);
     let active_quality = quality;
     let active_fps = max_fps.clamp(5, 120);
     let session_id = Uuid::new_v4();
@@ -744,13 +849,25 @@ async fn handle_session(
         audio_supported: cfg.security.allow_audio,
         file_transfer_supported: cfg.security.allow_file_transfer,
         terminal_supported: cfg.security.allow_terminal,
-        privacy_mode_supported: true,
+        privacy_mode_supported: false,
         locked: session_state().locked,
         server_time_ms: now_unix_ms(),
     };
 
     let encoder_probe = VideoEncoder::new(negotiated_codec, active_quality, active_fps);
     let encoder_impl = encoder_probe.implementation_name().to_string();
+
+    let host_transcript = auth_transcript(
+        "host",
+        &inner.identity.public_key_b64,
+        &controller.public_key_b64,
+        &tls_binding,
+        &host_nonce,
+        &nonce,
+        mode,
+        request_trust,
+    );
+    let host_signature = sign_ed25519(&inner.pkcs8, &host_transcript)?;
 
     ctrl_tx
         .send_json(&HostEvent::Welcome {
@@ -761,6 +878,7 @@ async fn handle_session(
             active_codec: negotiated_codec,
             quality: active_quality,
             encoder_impl,
+            host_signature,
         })
         .await?;
 
@@ -779,11 +897,14 @@ async fn handle_session(
         display: DisplayInfo,
         quality: QualityPreset,
         codec: VideoCodec,
+        peer_supported_codecs: Vec<VideoCodec>,
         fps: u32,
+        adaptive_resolution: bool,
         generation: u32,
         force_key: bool,
         reconfigure: bool,
         flight: FlightController,
+        last_keyframe_req_ms: u64,
         last_frame_seq: u32,
         last_frame_at_ms: u64,
     }
@@ -793,11 +914,14 @@ async fn handle_session(
         display: active_display.clone(),
         quality: active_quality,
         codec: negotiated_codec,
+        peer_supported_codecs: ctrl_supported_codecs,
         fps: active_fps,
+        adaptive_resolution,
         generation: 1,
         force_key: true,
         reconfigure: true,
         flight: FlightController::new(flight_capacity, active_fps, is_direct, now_unix_ms()),
+        last_keyframe_req_ms: 0,
         last_frame_seq: 0,
         last_frame_at_ms: now_unix_ms(),
     }));
@@ -812,6 +936,12 @@ async fn handle_session(
         let evt_v = evt_tx.clone();
         let allow_synth = inner.allow_synthetic_capture;
         let rt_handle = tokio::runtime::Handle::current();
+        let route_mode = match route {
+            RouteKind::QuicLanDirect => RouteMode::Lan,
+            RouteKind::QuicTailscaleDirect => RouteMode::Tailscale,
+            RouteKind::QuicP2pDirect => RouteMode::P2p,
+            _ => RouteMode::Relay,
+        };
         let _ = std::thread::Builder::new()
             .name("tarodesk-video-tx".into())
             .spawn(move || {
@@ -819,17 +949,29 @@ async fn handle_session(
                 let stop_v = video_stop_rx;
                 let mut capturer = None;
                 let mut encoder: Option<VideoEncoder> = None;
-                let mut last_raw: Option<tarodesk_platform::CapturedFrame> = None;
+                // Latest captured frame awaiting flight credit — NEVER dropped on congestion!
+                let mut pending_frame: Option<tarodesk_platform::CapturedFrame> = None;
+                // Last sent frame kept for instant keyframe re-emission on static desktops.
+                let mut last_sent_capture: Option<tarodesk_platform::CapturedFrame> = None;
                 let mut seq: u32 = 0;
                 let mut last_sent_ms: u64 = 0;
                 let mut target_w: u32 = 1280;
                 let mut target_h: u32 = 720;
+                let mut ladder = adaptive_resolution_ladder(target_w, target_h);
+                let mut rung_idx: usize = 0;
+                let mut last_rung_change_ms: u64 = 0;
+                let mut last_adapt_tick_ms: u64 = now_unix_ms();
+                let mut cur_bitrate: u32 = 2_500_000;
+                let mut lan_guard = LanGuardState::default();
+                let mut interval_sent_bytes: u64 = 0;
+                let mut interval_dropped: u32 = 0;
+                let mut interval_frames: u32 = 0;
 
                 loop {
                     if *stop_v.borrow() {
                         break;
                     }
-                    let (need_reconf, disp, quality, codec, fps, generation) = {
+                    let (need_reconf, disp, quality, codec, fps, adaptive_res, generation) = {
                         let mut s = st_v.lock().unwrap();
                         let r = s.reconfigure;
                         s.reconfigure = false;
@@ -839,17 +981,34 @@ async fn handle_session(
                             s.quality,
                             s.codec,
                             s.fps,
+                            s.adaptive_resolution,
                             s.generation,
                         )
                     };
 
+                    let budget = bitrate_budget(quality, route_mode);
+
                     if need_reconf || capturer.is_none() || encoder.is_none() {
-                        let sz = disp.encode_size(quality.profile());
-                        target_w = sz.width;
-                        target_h = sz.height;
+                        let base_sz = disp.encode_size(quality.profile());
+                        ladder = adaptive_resolution_ladder(base_sz.width, base_sz.height);
+                        rung_idx = 0;
+                        target_w = ladder[0].width;
+                        target_h = ladder[0].height;
+                        cur_bitrate = budget.start_kbps * 1000;
+                        lan_guard = LanGuardState::default();
+                        last_rung_change_ms = now_unix_ms();
                         match open_capturer(&disp, target_w, target_h, fps, allow_synth) {
                             Ok(cap) => {
-                                let enc = VideoEncoder::new(codec, quality, fps);
+                                let mut enc = VideoEncoder::new(codec, quality, fps);
+                                enc.set_bitrate(cur_bitrate);
+                                {
+                                    let mut s = st_v.lock().unwrap();
+                                    s.flight.reconfigure(generation);
+                                    s.flight.set_rate_bytes_per_sec(
+                                        ((cur_bitrate / 8) as f64 * 2.0).max(425_000.0),
+                                        now_unix_ms(),
+                                    );
+                                }
                                 let _ = evt_v.send(HostEvent::StreamInfo {
                                     stream_generation: generation,
                                     geometry_revision: disp.revision,
@@ -865,7 +1024,8 @@ async fn handle_session(
                                 });
                                 capturer = Some(cap);
                                 encoder = Some(enc);
-                                last_raw = None;
+                                pending_frame = None;
+                                last_sent_capture = None;
                                 seq = 0;
                             }
                             Err(err) => {
@@ -882,36 +1042,139 @@ async fn handle_session(
                     let frame_interval_ms = (1000 / fps.clamp(5, 120)) as u64;
                     let loop_start = now_unix_ms();
 
+                    // 1. Capture newest frame into `pending_frame` slot (never discard final static frame!)
                     let captured = {
                         let cap = capturer.as_mut().unwrap();
                         cap.next_frame()
                     };
-
-                    let frame_to_encode = match captured {
+                    match captured {
                         Ok(Some(raw)) => {
-                            last_raw = Some(raw.clone());
-                            Some(raw)
+                            pending_frame = Some(raw);
                         }
-                        Ok(None) => {
-                            // Static desktop: re-encode cached frame immediately if a keyframe was requested!
-                            let want_key = st_v.lock().unwrap().force_key;
-                            if want_key {
-                                last_raw.clone().map(|mut f| {
-                                    f.capture_ms = now_unix_ms();
-                                    f
-                                })
-                            } else {
-                                None
-                            }
-                        }
+                        Ok(None) => {}
                         Err(_) => {
                             capturer = None;
-                            None
+                            continue;
                         }
-                    };
+                    }
 
-                    if let Some(raw) = frame_to_encode {
-                        let now_ms = now_unix_ms();
+                    let now_ms = now_unix_ms();
+
+                    // 2. Stale in-flight recovery (1.8s -> 3.6s -> 7.2s) & static keyframe probe
+                    {
+                        let mut s = st_v.lock().unwrap();
+                        if s.flight.reclaim_stale(now_ms) {
+                            s.force_key = true;
+                        }
+                        if pending_frame.is_none()
+                            && s.force_key
+                            && let Some(mut cached) = last_sent_capture.clone()
+                        {
+                            cached.capture_ms = now_ms;
+                            pending_frame = Some(cached);
+                        }
+                    }
+
+                    // 3. 1-second Adaptive Bitrate + Resolution-First Ladder (TaroBird LanGuard)
+                    if now_ms.saturating_sub(last_adapt_tick_ms) >= 1000 {
+                        let dt_secs =
+                            (now_ms.saturating_sub(last_adapt_tick_ms) as f64 / 1000.0).max(0.5);
+                        let (delivery, oldest) = {
+                            let s = st_v.lock().unwrap();
+                            (s.flight.delivery_ms(), s.flight.oldest_inflight_ms(now_ms))
+                        };
+                        let sent_bps = (interval_sent_bytes as f64 * 8.0) / dt_secs;
+                        let drop_frac = if interval_frames + interval_dropped > 0 {
+                            Some(
+                                interval_dropped as f64
+                                    / (interval_frames + interval_dropped) as f64,
+                            )
+                        } else {
+                            None
+                        };
+                        lan_guard = lan_guard.step(
+                            LanGuardReport {
+                                fraction_lost: drop_frac,
+                                round_trip_time_ms: delivery.map(|d| d as f64),
+                                sent_bps: Some(sent_bps),
+                                resent_bps: None,
+                            },
+                            budget,
+                        );
+                        let congested = oldest >= 550
+                            || delivery.unwrap_or(0) >= 650
+                            || interval_dropped > 0
+                            || lan_guard.tripped;
+                        let healthy = !congested && oldest < 200 && delivery.unwrap_or(0) <= 180;
+                        let min_bps = budget.min_kbps * 1000;
+                        let max_bps = if lan_guard.tripped {
+                            (budget.max_bitrate / 2).max(min_bps)
+                        } else {
+                            budget.max_bitrate
+                        };
+
+                        if congested {
+                            cur_bitrate = ((cur_bitrate as f64 * 0.75) as u32).max(min_bps);
+                            if let Some(enc) = encoder.as_mut() {
+                                enc.set_bitrate(cur_bitrate);
+                            }
+                            if adaptive_res
+                                && cur_bitrate <= (min_bps as f64 * 1.2) as u32
+                                && rung_idx + 1 < ladder.len()
+                                && now_ms.saturating_sub(last_rung_change_ms) >= 2_000
+                            {
+                                rung_idx += 1;
+                                target_w = ladder[rung_idx].width;
+                                target_h = ladder[rung_idx].height;
+                                last_rung_change_ms = now_ms;
+                                st_v.lock().unwrap().force_key = true;
+                                if let Some(enc) = encoder.as_ref() {
+                                    let _ = evt_v.send(HostEvent::StreamInfo {
+                                        stream_generation: generation,
+                                        geometry_revision: disp.revision,
+                                        display_id: disp.id.clone(),
+                                        codec: enc.active_codec(),
+                                        width: target_w,
+                                        height: target_h,
+                                        encoder_impl: enc.implementation_name().to_string(),
+                                    });
+                                }
+                            }
+                        } else if healthy {
+                            cur_bitrate = ((cur_bitrate as f64 * 1.15) as u32).min(max_bps);
+                            if let Some(enc) = encoder.as_mut() {
+                                enc.set_bitrate(cur_bitrate);
+                            }
+                            if adaptive_res
+                                && rung_idx > 0
+                                && now_ms.saturating_sub(last_rung_change_ms) >= 6_000
+                            {
+                                rung_idx -= 1;
+                                target_w = ladder[rung_idx].width;
+                                target_h = ladder[rung_idx].height;
+                                last_rung_change_ms = now_ms;
+                                st_v.lock().unwrap().force_key = true;
+                                if let Some(enc) = encoder.as_ref() {
+                                    let _ = evt_v.send(HostEvent::StreamInfo {
+                                        stream_generation: generation,
+                                        geometry_revision: disp.revision,
+                                        display_id: disp.id.clone(),
+                                        codec: enc.active_codec(),
+                                        width: target_w,
+                                        height: target_h,
+                                        encoder_impl: enc.implementation_name().to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        interval_sent_bytes = 0;
+                        interval_dropped = 0;
+                        interval_frames = 0;
+                        last_adapt_tick_ms = now_ms;
+                    }
+
+                    // 4. Encode & send pending frame as soon as FlightController grants credit
+                    if pending_frame.is_some() {
                         let (can_send, force_key) = {
                             let mut s = st_v.lock().unwrap();
                             let fk = s.force_key;
@@ -922,47 +1185,74 @@ async fn handle_session(
                             (ok, fk)
                         };
                         if can_send {
+                            let raw = pending_frame.take().unwrap();
                             let rgba_frame = RgbaFrame {
                                 width: raw.width,
                                 height: raw.height,
-                                data: raw.rgba,
+                                data: raw.rgba.clone(),
                                 capture_ms: raw.capture_ms,
                             };
                             let scaled = scale_rgba(&rgba_frame, target_w, target_h);
                             let enc = encoder.as_mut().unwrap();
-                            if let Ok(encoded) = enc.encode(&scaled, force_key) {
-                                let is_idle_keepalive = encoded.dirty_tiles == 0
-                                    && !encoded.key
-                                    && now_ms.saturating_sub(last_sent_ms) < 750;
-                                if !is_idle_keepalive {
-                                    seq = seq.saturating_add(1).max(1);
-                                    let hdr = ScreenFrameHeader {
-                                        key: encoded.key,
-                                        codec: encoded.codec,
-                                        sequence: seq,
-                                        geometry_revision: disp.revision,
-                                        stream_generation: generation,
-                                        capture_ms: raw.capture_ms,
-                                        width: encoded.width as u16,
-                                        height: encoded.height as u16,
-                                        payload_len: encoded.payload.len() as u32,
-                                    };
-                                    if let Ok(packet) = hdr.encode_packet(&encoded.payload) {
-                                        let pkt_len = packet.len();
-                                        media_v.send_video(packet);
-                                        last_sent_ms = now_ms;
-                                        let mut s = st_v.lock().unwrap();
-                                        s.flight.on_sent(seq, pkt_len, now_ms);
-                                        s.last_frame_seq = seq;
-                                        s.last_frame_at_ms = now_ms;
+                            match enc.encode(&scaled, force_key) {
+                                Ok(Some(encoded)) => {
+                                    let is_idle_keepalive = encoded.dirty_tiles == 0
+                                        && !encoded.key
+                                        && now_ms.saturating_sub(last_sent_ms) < 750;
+                                    if !is_idle_keepalive {
+                                        seq = seq.saturating_add(1).max(1);
+                                        let hdr = ScreenFrameHeader {
+                                            key: encoded.key,
+                                            codec: encoded.codec,
+                                            sequence: seq,
+                                            geometry_revision: disp.revision,
+                                            stream_generation: generation,
+                                            capture_ms: raw.capture_ms,
+                                            width: encoded.width as u16,
+                                            height: encoded.height as u16,
+                                            payload_len: encoded.payload.len() as u32,
+                                        };
+                                        if let Ok(packet) = hdr.encode_packet(&encoded.payload) {
+                                            let pkt_len = packet.len();
+                                            if media_v.send_video(packet) {
+                                                last_sent_ms = now_ms;
+                                                last_sent_capture = Some(raw);
+                                                interval_sent_bytes += pkt_len as u64;
+                                                interval_frames += 1;
+                                                let mut s = st_v.lock().unwrap();
+                                                s.flight.on_sent(seq, pkt_len, now_ms);
+                                                s.last_frame_seq = seq;
+                                                s.last_frame_at_ms = now_ms;
+                                            } else {
+                                                // Transport queue saturated: keep frame pending &
+                                                // force IDR on next send so H.264 stays clean!
+                                                interval_dropped += 1;
+                                                pending_frame = Some(raw);
+                                                st_v.lock().unwrap().force_key = true;
+                                            }
+                                        }
+                                    } else {
+                                        last_sent_capture = Some(raw);
                                     }
+                                }
+                                Ok(None) => {
+                                    // Async HW encoder buffered frame — keep latest for static recovery
+                                    last_sent_capture = Some(raw);
+                                }
+                                Err(_) => {
+                                    st_v.lock().unwrap().force_key = true;
                                 }
                             }
                         }
                     }
 
                     let elapsed = now_unix_ms().saturating_sub(loop_start);
-                    let sleep_ms = frame_interval_ms.saturating_sub(elapsed).max(2);
+                    let sleep_ms = if pending_frame.is_some() {
+                        // A final frame is waiting on ACK credit: wake promptly (5ms)!
+                        5
+                    } else {
+                        frame_interval_ms.saturating_sub(elapsed).max(2)
+                    };
                     std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
@@ -975,7 +1265,7 @@ async fn handle_session(
     let mut input_paused_until_ms: u64 = 0;
     let mut last_cursor = CursorShape::Default;
     let mut terminals: HashMap<Uuid, Arc<RemoteShell>> = HashMap::new();
-    let mut uploads: HashMap<Uuid, tokio::fs::File> = HashMap::new();
+    let mut uploads: HashMap<Uuid, PendingUpload> = HashMap::new();
     let mut audio_handle: Option<tarodesk_platform::audio::AudioCaptureHandle> = None;
 
     let mut housekeep = tokio::time::interval(Duration::from_millis(120));
@@ -1006,6 +1296,7 @@ async fn handle_session(
                         takeover_monitor_stop();
                         active_lease = None;
                         input_paused_until_ms = 0;
+                        release_exclusive_controller(&inner, session_id);
                         if let Some((sess, _)) = inner.active_sessions.lock().unwrap().get_mut(&session_id) {
                             sess.controlling = false;
                         }
@@ -1030,8 +1321,8 @@ async fn handle_session(
                     let _ = evt_tx.send(HostEvent::CursorUpdate { shape });
                 }
 
-                // Bidirectional clipboard sync
-                if cur_cfg.security.allow_clipboard && granted_permission != AccessPermission::FilesOnly
+                // Bidirectional clipboard sync (Control permission ONLY — never leak host clipboard to ViewOnly!)
+                if cur_cfg.security.allow_clipboard && granted_permission == AccessPermission::Control
                     && let Some((text, hash)) = clipboard.poll_changed() {
                         let _ = evt_tx.send(HostEvent::ClipboardText { text, hash });
                     }
@@ -1045,18 +1336,30 @@ async fn handle_session(
                             server_ms: now_unix_ms(),
                         });
                     }
-                    ControlMessage::FrameAck { frame_sequence, held_ms } => {
-                        stream_state.lock().unwrap().flight.on_ack(frame_sequence, held_ms, now_unix_ms());
+                    ControlMessage::FrameAck { stream_generation, frame_sequence, held_ms } => {
+                        stream_state.lock().unwrap().flight.on_ack(
+                            stream_generation,
+                            frame_sequence,
+                            held_ms,
+                            now_unix_ms(),
+                        );
                     }
                     ControlMessage::RequestKeyframe => {
-                        stream_state.lock().unwrap().force_key = true;
+                        let now_ms = now_unix_ms();
+                        let mut s = stream_state.lock().unwrap();
+                        if now_ms.saturating_sub(s.last_keyframe_req_ms) >= 500 {
+                            s.force_key = true;
+                            s.last_keyframe_req_ms = now_ms;
+                        }
                     }
                     ControlMessage::SelectDisplay { display_id } => {
                         let all = list_displays();
                         if let Some(found) = all.into_iter().find(|d| d.id == display_id) {
                             let mut s = stream_state.lock().unwrap();
                             s.display = found.clone();
-                            s.generation += 1;
+                            s.generation = s.generation.saturating_add(1);
+                            let next_gen = s.generation;
+                            s.flight.reconfigure(next_gen);
                             s.force_key = true;
                             s.reconfigure = true;
                             if let Some((sess, _)) = inner.active_sessions.lock().unwrap().get_mut(&session_id) {
@@ -1064,16 +1367,17 @@ async fn handle_session(
                             }
                         }
                     }
-                    ControlMessage::SetQuality { quality, codec, max_fps, adaptive_resolution: _ } => {
+                    ControlMessage::SetQuality { quality, codec, max_fps, adaptive_resolution } => {
                         let mut s = stream_state.lock().unwrap();
                         s.quality = quality;
-                        if let Some(c) = codec.filter(|c| supported_codecs().contains(c)) {
-                            s.codec = c;
-                        }
+                        s.adaptive_resolution = adaptive_resolution;
+                        s.codec = negotiate_codec(codec, &s.peer_supported_codecs);
                         let new_fps = max_fps.clamp(5, 120);
                         s.fps = new_fps;
                         s.flight.set_target_fps(new_fps);
-                        s.generation += 1;
+                        s.generation = s.generation.saturating_add(1);
+                        let next_gen = s.generation;
+                        s.flight.reconfigure(next_gen);
                         s.force_key = true;
                         s.reconfigure = true;
                     }
@@ -1083,6 +1387,8 @@ async fn handle_session(
                             let _ = evt_tx.send(HostEvent::ControlRevoked { reason: "control_not_permitted".into() });
                         } else if session_state().locked {
                             let _ = evt_tx.send(HostEvent::ControlRevoked { reason: "screen_locked".into() });
+                        } else if !try_acquire_exclusive_controller(&inner, session_id) {
+                            let _ = evt_tx.send(HostEvent::ControlRevoked { reason: "control_held_by_another_session".into() });
                         } else {
                             if cur_cfg.security.local_takeover_mode != LocalTakeoverMode::Off {
                                 let _ = takeover_monitor_start();
@@ -1109,10 +1415,13 @@ async fn handle_session(
                             }
                     }
                     ControlMessage::ReleaseControl => {
-                        let _ = injector.release_all();
-                        takeover_monitor_stop();
-                        active_lease = None;
-                        input_paused_until_ms = 0;
+                        if active_lease.is_some() {
+                            let _ = injector.release_all();
+                            takeover_monitor_stop();
+                            active_lease = None;
+                            input_paused_until_ms = 0;
+                            release_exclusive_controller(&inner, session_id);
+                        }
                         if let Some((sess, _)) = inner.active_sessions.lock().unwrap().get_mut(&session_id) {
                             sess.controlling = false;
                         }
@@ -1139,7 +1448,8 @@ async fn handle_session(
                         }
                     }
                     ControlMessage::SetAudio { enabled } => {
-                        let allowed = inner.config.lock().unwrap().security.allow_audio;
+                        let allowed = inner.config.lock().unwrap().security.allow_audio
+                            && granted_permission == AccessPermission::Control;
                         if !enabled {
                             audio_handle = None;
                             let _ = evt_tx.send(HostEvent::AudioState { active: false, reason: None });
@@ -1182,8 +1492,12 @@ async fn handle_session(
                             }
                         }
                     }
-                    ControlMessage::SetPrivacyMode { enabled } => {
-                        let _ = evt_tx.send(HostEvent::PrivacyState { active: enabled });
+                    ControlMessage::SetPrivacyMode { .. } => {
+                        let _ = evt_tx.send(HostEvent::PrivacyState { active: false });
+                        let _ = evt_tx.send(HostEvent::Notice {
+                            code: "unsupported".into(),
+                            message: "Privacy screen blanking is not yet supported on this OS.".into(),
+                        });
                     }
                     ControlMessage::LockHostScreen => {
                         if granted_permission == AccessPermission::Control {
@@ -1191,8 +1505,18 @@ async fn handle_session(
                         }
                     }
                     ControlMessage::File(op) => {
-                        if inner.config.lock().unwrap().security.allow_file_transfer {
+                        let file_permitted = matches!(
+                            granted_permission,
+                            AccessPermission::Control | AccessPermission::FilesOnly
+                        ) && inner.config.lock().unwrap().security.allow_file_transfer;
+                        if file_permitted {
                             handle_file_op(op, &mut uploads, &evt_tx).await;
+                        } else {
+                            let _ = evt_tx.send(HostEvent::FileAck {
+                                transfer_id: file_op_transfer_id(&op),
+                                ok: false,
+                                message: Some("file_transfer_not_permitted".into()),
+                            });
                         }
                     }
                     ControlMessage::Terminal(op) => {
@@ -1213,11 +1537,17 @@ async fn handle_session(
 
     // Guaranteed cleanup: stop capture, release all pressed keys/buttons, stop takeover monitor
     let _ = video_stop_tx.send(true);
-    let _ = injector.release_all();
-    takeover_monitor_stop();
+    if active_lease.is_some() {
+        let _ = injector.release_all();
+        takeover_monitor_stop();
+        release_exclusive_controller(&inner, session_id);
+    }
     drop(audio_handle);
     terminals.clear();
-    uploads.clear();
+    for (_, up) in uploads.drain() {
+        drop(up.file);
+        let _ = std::fs::remove_file(&up.part_path);
+    }
     inner.active_sessions.lock().unwrap().remove(&session_id);
     drop(evt_tx);
     let _ = writer_task.await;
@@ -1233,6 +1563,49 @@ async fn handle_session(
     }
 
     Ok(())
+}
+
+fn try_acquire_exclusive_controller(inner: &HostInner, session_id: Uuid) -> bool {
+    let mut slot = inner.active_controller_session.lock().unwrap();
+    match *slot {
+        None => {
+            *slot = Some(session_id);
+            true
+        }
+        Some(holder) if holder == session_id => true,
+        Some(holder) => {
+            // Reclaim if previous holder is no longer active
+            let still_active = inner
+                .active_sessions
+                .lock()
+                .unwrap()
+                .get(&holder)
+                .is_some_and(|(s, _)| s.controlling);
+            if !still_active {
+                *slot = Some(session_id);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn release_exclusive_controller(inner: &HostInner, session_id: Uuid) {
+    let mut slot = inner.active_controller_session.lock().unwrap();
+    if *slot == Some(session_id) {
+        *slot = None;
+    }
+}
+
+fn file_op_transfer_id(op: &FileOp) -> Uuid {
+    match op {
+        FileOp::DownloadRequest { transfer_id, .. }
+        | FileOp::UploadStart { transfer_id, .. }
+        | FileOp::Chunk { transfer_id, .. }
+        | FileOp::Cancel { transfer_id } => *transfer_id,
+        _ => Uuid::nil(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1259,7 +1632,7 @@ async fn authenticate_controller(
         SessionMode::FilesOnly => AccessPermission::FilesOnly,
     };
 
-    // 1. Check trusted device list (exact Ed25519 public key pin)
+    // 1. Check trusted device list (exact Ed25519 public key pin — never locked out by IP brute force)
     if let Some(trusted) = cfg.security.trusted_devices.iter().find(|t| {
         t.device_id == controller.device_id && t.public_key_b64 == controller.public_key_b64
     }) && !cfg.security.ask_before_allowing
@@ -1270,7 +1643,28 @@ async fn authenticate_controller(
         }
     }
 
-    // 2. Check access code or permanent unattended password
+    let peer_ip = peer_ip_key(remote_addr);
+    let now_ms = now_unix_ms();
+
+    // 2. Enforce per-IP cooldown against credential brute-force
+    let rate_limited = {
+        inner
+            .auth_limiter
+            .lock()
+            .unwrap()
+            .check_allowed(&peer_ip, now_ms)
+            .is_some()
+    };
+    if rate_limited {
+        let _ = ctrl_tx
+            .send_json(&HostEvent::AuthDenied {
+                reason: "rate_limited".into(),
+            })
+            .await;
+        return Ok(None);
+    }
+
+    // 3. Check access code or permanent unattended password
     let current_code = inner.current_access_code();
     let code_matches = access_code.is_some_and(|c| !c.is_empty() && c == current_code);
     let perm_matches = cfg.security.allow_unattended
@@ -1278,6 +1672,7 @@ async fn authenticate_controller(
         && access_code.is_some_and(|c| c == cfg.security.permanent_password);
 
     if (code_matches || perm_matches) && !cfg.security.ask_before_allowing {
+        inner.auth_limiter.lock().unwrap().record_success(&peer_ip);
         if request_trust {
             let td = TrustedDevice {
                 device_id: controller.device_id.clone(),
@@ -1294,7 +1689,7 @@ async fn authenticate_controller(
         return Ok(Some(desired_perm));
     }
 
-    // 3. Interactive approval request when `ask_before_allowing` or `AuthMode::InteractiveApproval`
+    // 4. Interactive approval request when `ask_before_allowing` or `AuthMode::InteractiveApproval`
     if cfg.security.ask_before_allowing || auth_mode == AuthMode::InteractiveApproval {
         let req_id = Uuid::new_v4();
         let (tx, rx) = oneshot::channel();
@@ -1327,8 +1722,12 @@ async fn authenticate_controller(
         };
 
         match decision {
-            ApprovalDecision::AllowOnce(p) => return Ok(Some(clamp_permission(desired_perm, p))),
+            ApprovalDecision::AllowOnce(p) => {
+                inner.auth_limiter.lock().unwrap().record_success(&peer_ip);
+                return Ok(Some(clamp_permission(desired_perm, p)));
+            }
             ApprovalDecision::AllowAndTrust(p) => {
+                inner.auth_limiter.lock().unwrap().record_success(&peer_ip);
                 let effective = clamp_permission(desired_perm, p);
                 let td = TrustedDevice {
                     device_id: controller.device_id.clone(),
@@ -1354,6 +1753,14 @@ async fn authenticate_controller(
         }
     }
 
+    let should_rotate = inner
+        .auth_limiter
+        .lock()
+        .unwrap()
+        .record_failure(&peer_ip, now_ms);
+    if should_rotate {
+        inner.rotate_code();
+    }
     let _ = ctrl_tx
         .send_json(&HostEvent::AuthDenied {
             reason: "invalid_access_code".into(),
@@ -1384,9 +1791,15 @@ fn default_browse_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+struct PendingUpload {
+    file: tokio::fs::File,
+    part_path: PathBuf,
+    final_path: PathBuf,
+}
+
 async fn handle_file_op(
     op: FileOp,
-    uploads: &mut HashMap<Uuid, tokio::fs::File>,
+    uploads: &mut HashMap<Uuid, PendingUpload>,
     evt_tx: &mpsc::UnboundedSender<HostEvent>,
 ) {
     match op {
@@ -1499,23 +1912,42 @@ async fn handle_file_op(
         }
         FileOp::UploadStart {
             transfer_id, path, ..
-        } => match tokio::fs::File::create(&path).await {
-            Ok(file) => {
-                uploads.insert(transfer_id, file);
-                let _ = evt_tx.send(HostEvent::FileAck {
-                    transfer_id,
-                    ok: true,
-                    message: Some("upload_ready".into()),
-                });
+        } => {
+            let final_path = PathBuf::from(&path);
+            let part_name = format!(
+                ".{}.tarodesk-part-{}",
+                final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload"),
+                &transfer_id.to_string()[..8]
+            );
+            let part_path = final_path.with_file_name(part_name);
+            match tokio::fs::File::create(&part_path).await {
+                Ok(file) => {
+                    uploads.insert(
+                        transfer_id,
+                        PendingUpload {
+                            file,
+                            part_path,
+                            final_path,
+                        },
+                    );
+                    let _ = evt_tx.send(HostEvent::FileAck {
+                        transfer_id,
+                        ok: true,
+                        message: Some("upload_ready".into()),
+                    });
+                }
+                Err(err) => {
+                    let _ = evt_tx.send(HostEvent::FileAck {
+                        transfer_id,
+                        ok: false,
+                        message: Some(err.to_string()),
+                    });
+                }
             }
-            Err(err) => {
-                let _ = evt_tx.send(HostEvent::FileAck {
-                    transfer_id,
-                    ok: false,
-                    message: Some(err.to_string()),
-                });
-            }
-        },
+        }
         FileOp::Chunk {
             transfer_id,
             data_b64,
@@ -1523,23 +1955,63 @@ async fn handle_file_op(
             ..
         } => {
             use tokio::io::AsyncWriteExt;
-            if let Some(file) = uploads.get_mut(&transfer_id) {
-                if let Ok(bytes) = STANDARD.decode(&data_b64) {
-                    let _ = file.write_all(&bytes).await;
+            let mut failed_err: Option<String> = None;
+            if let Some(up) = uploads.get_mut(&transfer_id) {
+                if !data_b64.is_empty() {
+                    match STANDARD.decode(&data_b64) {
+                        Ok(bytes) => {
+                            if let Err(err) = up.file.write_all(&bytes).await {
+                                failed_err = Some(err.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            failed_err = Some("invalid_base64".into());
+                        }
+                    }
                 }
-                if eof {
-                    let _ = file.flush().await;
-                    uploads.remove(&transfer_id);
-                    let _ = evt_tx.send(HostEvent::FileAck {
-                        transfer_id,
-                        ok: true,
-                        message: Some("upload_complete".into()),
-                    });
+                if failed_err.is_none()
+                    && eof
+                    && let Err(err) = up.file.flush().await
+                {
+                    failed_err = Some(err.to_string());
+                }
+            }
+            if let Some(err) = failed_err {
+                if let Some(up) = uploads.remove(&transfer_id) {
+                    drop(up.file);
+                    let _ = tokio::fs::remove_file(&up.part_path).await;
+                }
+                let _ = evt_tx.send(HostEvent::FileAck {
+                    transfer_id,
+                    ok: false,
+                    message: Some(err),
+                });
+            } else if eof && let Some(up) = uploads.remove(&transfer_id) {
+                drop(up.file);
+                match tokio::fs::rename(&up.part_path, &up.final_path).await {
+                    Ok(()) => {
+                        let _ = evt_tx.send(HostEvent::FileAck {
+                            transfer_id,
+                            ok: true,
+                            message: Some("upload_complete".into()),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&up.part_path).await;
+                        let _ = evt_tx.send(HostEvent::FileAck {
+                            transfer_id,
+                            ok: false,
+                            message: Some(err.to_string()),
+                        });
+                    }
                 }
             }
         }
         FileOp::Cancel { transfer_id } => {
-            uploads.remove(&transfer_id);
+            if let Some(up) = uploads.remove(&transfer_id) {
+                drop(up.file);
+                let _ = tokio::fs::remove_file(&up.part_path).await;
+            }
         }
     }
 }

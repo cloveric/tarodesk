@@ -30,6 +30,7 @@ egui = "0.31"
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 lz4_flex = "0.11"
+md-5 = "0.10"
 qrcode = "0.15"
 quinn = "0.11"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

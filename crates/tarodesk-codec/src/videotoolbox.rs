@@ -3,10 +3,11 @@
 //! `CoreVideo.framework`. Zero Objective-C or C source files required.
 
 use anyhow::{Result, bail, ensure};
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -217,10 +218,6 @@ unsafe extern "C" {
         source_frame_ref_con: *mut c_void,
         info_flags_out: *mut u32,
     ) -> OSStatus;
-    fn VTCompressionSessionCompleteFrames(
-        session: VTCompressionSessionRef,
-        complete_until: CMTime,
-    ) -> OSStatus;
     fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
 
     fn VTDecompressionSessionCreate(
@@ -245,7 +242,8 @@ unsafe extern "C" {
 }
 
 struct EncoderSink {
-    outputs: Mutex<VecDeque<(bool, Vec<u8>)>>,
+    tx: Mutex<mpsc::Sender<(u64, bool, Vec<u8>)>>,
+    in_flight: AtomicUsize,
 }
 
 unsafe extern "C" fn encode_callback(
@@ -255,10 +253,14 @@ unsafe extern "C" fn encode_callback(
     _info_flags: u32,
     sample_buffer: CMSampleBufferRef,
 ) {
-    if status != 0 || sample_buffer.is_null() || ref_con.is_null() {
+    if ref_con.is_null() {
         return;
     }
     let sink = unsafe { &*(ref_con as *const EncoderSink) };
+    sink.in_flight.fetch_sub(1, Ordering::AcqRel);
+    if status != 0 || sample_buffer.is_null() {
+        return;
+    }
     let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false) };
     let mut is_key = true;
     if !attachments.is_null() && unsafe { CFArrayGetCount(attachments) } > 0 {
@@ -340,15 +342,16 @@ unsafe extern "C" fn encode_callback(
     }
 
     if !annexb.is_empty()
-        && let Ok(mut queue) = sink.outputs.lock()
+        && let Ok(tx) = sink.tx.lock()
     {
-        queue.push_back((is_key, annexb));
+        let _ = tx.send((0, is_key, annexb));
     }
 }
 
 pub struct VtH264Encoder {
     session: VTCompressionSessionRef,
     sink: Arc<EncoderSink>,
+    rx: mpsc::Receiver<(u64, bool, Vec<u8>)>,
     width: u32,
     height: u32,
     force_key: bool,
@@ -360,8 +363,10 @@ unsafe impl Send for VtH264Encoder {}
 impl VtH264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
         ensure!(width >= 16 && height >= 16, "vt_dimensions_too_small");
+        let (tx, rx) = mpsc::channel();
         let sink = Arc::new(EncoderSink {
-            outputs: Mutex::new(VecDeque::new()),
+            tx: Mutex::new(tx),
+            in_flight: AtomicUsize::new(0),
         });
 
         let spec = unsafe {
@@ -441,7 +446,8 @@ impl VtH264Encoder {
             );
             CFRelease(cf_fr as _);
 
-            let key_interval = (fps * 3) as i32;
+            // On-demand IDR via force_key rather than heavy 3-second periodic keyframe spikes.
+            let key_interval = (fps * 60) as i32;
             let cf_ki = CFNumberCreate(
                 kCFAllocatorDefault,
                 K_CF_NUMBER_SINT32,
@@ -460,6 +466,7 @@ impl VtH264Encoder {
         Ok(Self {
             session,
             sink,
+            rx,
             width,
             height,
             force_key: true,
@@ -477,12 +484,31 @@ impl VtH264Encoder {
         self.force_key = true;
     }
 
-    pub fn encode_rgba(
-        &mut self,
-        rgba: &[u8],
-        capture_ms: u64,
-        force_key: bool,
-    ) -> Result<Option<(bool, Vec<u8>)>> {
+    pub fn in_flight(&self) -> usize {
+        self.sink.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Adjust average bitrate live without tearing down or rebuilding the VideoToolbox session.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        unsafe {
+            let br = bitrate.clamp(400_000, 60_000_000) as i32;
+            let cf_br = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32,
+                (&br as *const i32).cast(),
+            );
+            VTSessionSetProperty(
+                self.session as _,
+                kVTCompressionPropertyKey_AverageBitRate,
+                cf_br as _,
+            );
+            CFRelease(cf_br as _);
+        }
+    }
+
+    /// Submit a frame asynchronously to VideoToolbox (returns in <0.5ms without
+    /// blocking the capture thread on `VTCompressionSessionCompleteFrames`).
+    pub fn submit_rgba(&mut self, rgba: &[u8], capture_ms: u64, force_key: bool) -> Result<()> {
         let w = self.width as usize;
         let h = self.height as usize;
         ensure!(rgba.len() == w * h * 4, "vt_rgba_len_mismatch");
@@ -550,6 +576,7 @@ impl VtH264Encoder {
         } else {
             self.frame_idx * 16
         });
+        self.sink.in_flight.fetch_add(1, Ordering::AcqRel);
         let enc_st = unsafe {
             VTCompressionSessionEncodeFrame(
                 self.session,
@@ -566,13 +593,46 @@ impl VtH264Encoder {
         }
         unsafe { CVPixelBufferRelease(pixel_buf) };
         if enc_st != 0 {
+            self.sink.in_flight.fetch_sub(1, Ordering::AcqRel);
             bail!("VTCompressionSessionEncodeFrame failed: {enc_st}");
         }
+        Ok(())
+    }
 
-        // Flush synchronous real-time frame output so caller gets minimal latency.
-        unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
-        let out = self.sink.outputs.lock().unwrap().pop_front();
-        Ok(out)
+    pub fn try_recv_encoded(&self) -> Option<(bool, Vec<u8>)> {
+        self.rx.try_recv().ok().map(|(_, k, b)| (k, b))
+    }
+
+    pub fn recv_encoded_timeout(&self, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+        self.rx.recv_timeout(timeout).ok().map(|(_, k, b)| (k, b))
+    }
+
+    /// Async-pipelined encode: submits without blocking on `CompleteFrames` and
+    /// immediately returns the next ready Annex-B frame (waiting briefly only on
+    /// forced keyframes or when `in_flight >= 2` to cap pipeline depth at <= 2 frames).
+    pub fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        capture_ms: u64,
+        force_key: bool,
+    ) -> Result<Option<(bool, Vec<u8>)>> {
+        // Cap encoder pipeline depth to <= 2 frames (avoids 69ms queue buildup at 3K 120fps)
+        if self.in_flight() >= 2
+            && let Some(ready) = self.recv_encoded_timeout(Duration::from_millis(25))
+        {
+            self.submit_rgba(rgba, capture_ms, force_key)?;
+            return Ok(Some(ready));
+        }
+        self.submit_rgba(rgba, capture_ms, force_key)?;
+        if let Some(ready) = self.try_recv_encoded() {
+            return Ok(Some(ready));
+        }
+        let wait = if force_key || self.frame_idx <= 2 {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(12)
+        };
+        Ok(self.recv_encoded_timeout(wait))
     }
 }
 

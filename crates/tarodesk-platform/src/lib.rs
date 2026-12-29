@@ -263,6 +263,7 @@ pub struct InputInjector {
     wheel_carry: Mutex<WheelCarry>,
     mac_modifiers: Mutex<u64>,
     held_button: Mutex<Option<tarodesk_protocol::session::MouseButton>>,
+    journal: Mutex<held_journal::HeldJournal>,
 }
 
 impl Default for InputInjector {
@@ -271,12 +272,31 @@ impl Default for InputInjector {
     }
 }
 
+fn button_journal_name(button: tarodesk_protocol::session::MouseButton) -> &'static str {
+    match button {
+        tarodesk_protocol::session::MouseButton::Left => "left",
+        tarodesk_protocol::session::MouseButton::Right => "right",
+        tarodesk_protocol::session::MouseButton::Middle => "other",
+    }
+}
+
+fn key_journal_code(code: KeyCode) -> u16 {
+    (code.mac_keycode() + 1).clamp(1, 0x17f)
+}
+
 impl InputInjector {
     pub fn new() -> Self {
+        let journal_path = std::env::temp_dir().join(format!(
+            "tarodesk-held-{}-{}.journal",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_file(&journal_path);
         Self {
             wheel_carry: Mutex::new(WheelCarry::default()),
             mac_modifiers: Mutex::new(0),
             held_button: Mutex::new(None),
+            journal: Mutex::new(held_journal::HeldJournal::new(journal_path, "tarodesk")),
         }
     }
 
@@ -302,10 +322,13 @@ impl InputInjector {
                     .ok_or_else(|| anyhow::anyhow!("screen_point_out_of_bounds"))?;
                 {
                     let mut held = self.held_button.lock().unwrap();
+                    let name = button_journal_name(*button);
                     if *down {
                         *held = Some(*button);
+                        let _ = self.journal.lock().unwrap().add_button(name);
                     } else if *held == Some(*button) {
                         *held = None;
+                        let _ = self.journal.lock().unwrap().remove_button(name);
                     }
                 }
                 let flags = *self.mac_modifiers.lock().unwrap();
@@ -319,7 +342,17 @@ impl InputInjector {
                 let mut carry = self.wheel_carry.lock().unwrap();
                 self.post_scroll(x, y, *dx, *dy, &mut carry, flags)
             }
-            InputEvent::Key { code, down, repeat } => self.post_key(*code, *down, *repeat),
+            InputEvent::Key { code, down, repeat } => {
+                if !repeat {
+                    let jcode = key_journal_code(*code);
+                    if *down {
+                        let _ = self.journal.lock().unwrap().add_key(jcode);
+                    } else {
+                        let _ = self.journal.lock().unwrap().remove_key(jcode);
+                    }
+                }
+                self.post_key(*code, *down, *repeat)
+            }
             InputEvent::Text { text } => self.post_text(text),
             InputEvent::Shortcut { codes } => {
                 for (code, down) in tarodesk_protocol::keys::expand_shortcut(codes) {
@@ -333,6 +366,7 @@ impl InputInjector {
     pub fn release_all(&self) -> Result<u32> {
         *self.mac_modifiers.lock().unwrap() = 0;
         *self.held_button.lock().unwrap() = None;
+        let _ = self.journal.lock().unwrap().clear();
         #[cfg(target_os = "macos")]
         {
             macos::release_all().map_err(|e| anyhow::anyhow!(e))
@@ -579,6 +613,17 @@ pub fn open_capturer(
     fps: u32,
     allow_synthetic_fallback: bool,
 ) -> Result<Box<dyn ScreenCapturer>> {
+    if allow_synthetic_fallback {
+        let scripted = SCRIPT_CAPTURE_FRAMES.load(std::sync::atomic::Ordering::SeqCst);
+        if scripted > 0 {
+            return Ok(Box::new(ScriptCapturer {
+                width: width.max(320),
+                height: height.max(180),
+                tick: 0,
+                total: scripted,
+            }));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         match macos::MacScreenCapturer::new(display.native_id, width, height, fps) {
@@ -701,5 +746,58 @@ impl ScreenCapturer for SyntheticCapturer {
 
     fn backend_name(&self) -> &'static str {
         "Synthetic Test Surface"
+    }
+}
+
+/// Deterministic scripted frame-count hook for integration tests verifying
+/// motion-then-static final-frame delivery and quality-switch resilience.
+/// Only active when `allow_synthetic_fallback == true` and value > 0.
+pub static SCRIPT_CAPTURE_FRAMES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+pub static SCRIPT_CAPTURE_LAST_TICK: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+struct ScriptCapturer {
+    width: u32,
+    height: u32,
+    tick: u32,
+    total: u32,
+}
+
+impl ScreenCapturer for ScriptCapturer {
+    fn next_frame(&mut self) -> Result<Option<CapturedFrame>> {
+        if self.tick >= self.total {
+            return Ok(None);
+        }
+        self.tick += 1;
+        SCRIPT_CAPTURE_LAST_TICK.store(self.tick, std::sync::atomic::Ordering::SeqCst);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            let row = y * w * 4;
+            for x in 0..w {
+                let bit = (x * 12) / w.max(1);
+                let v = if ((self.tick >> bit) & 1) == 1 {
+                    255u8
+                } else {
+                    0u8
+                };
+                let p = row + x * 4;
+                rgba[p] = v;
+                rgba[p + 1] = v;
+                rgba[p + 2] = v;
+            }
+        }
+        Ok(Some(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            rgba,
+            capture_ms: now_unix_ms(),
+        }))
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "Deterministic Test Surface"
     }
 }

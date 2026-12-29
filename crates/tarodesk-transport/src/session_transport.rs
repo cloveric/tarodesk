@@ -1,12 +1,19 @@
 #![allow(deprecated)]
 //! Unified end-to-end encrypted session transport supporting BOTH:
-//! 1. **QUIC (UDP, TLS 1.3 + BBR)** for direct LAN, Tailscale, and P2P connections.
+//! 1. **QUIC (UDP, TLS 1.3 + BBR)** for direct LAN, Tailscale, P2P, and
+//!    QUIC-over-TaroBird-Relay TURN UDP (`turn_quic`).
 //! 2. **End-to-End TLS 1.3 over multiplexed byte streams** for `tarobird-relay`
 //!    (mTLS reverse tunnel + SNI passthrough) and `tarodesk-relay` (`AttachBridge`).
 //!
-//! Over relayed TLS streams, control messages (input, leases, clipboard, files,
-//! terminal) are strictly prioritized ahead of video frames, and video frames
-//! use a bounded queue so slow WAN relays never accumulate multi-second lag.
+//! Hardened for TaroBird-level smoothness & security:
+//! - Exports TLS 1.3 keying material (`tarodesk-auth/v2`) on both QUIC & TLS
+//!   streams to bind Ed25519 mutual authentication to THIS exact connection.
+//! - Chunks relayed video frames into 16 KiB slices and drains control/input
+//!   messages between EVERY chunk so mouse/keyboard never queues behind video.
+//! - Parallelizes QUIC uni-stream reception so packet loss on frame N never
+//!   stalls reading frame N+1.
+//! - Reports exact enqueue status (`bool`) from `send_video` so `FlightController`
+//!   refunds dropped frames immediately and never wedges.
 
 use crate::cert::{PinnedOrTofuVerifier, TlsIdentity};
 use crate::quic::{read_binary_frame, write_binary_frame, write_json_frame};
@@ -19,17 +26,22 @@ use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Duration;
 use tarodesk_protocol::ALPN_TARODESK;
+use tarodesk_protocol::wire::SCREEN_PACKET_LIMIT;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const TAG_CTRL_JSON: u8 = 0x00;
 const TAG_VIDEO_FRAME: u8 = 0x01;
 const TAG_AUDIO_FRAME: u8 = 0x02;
+const TAG_VIDEO_CHUNK_CONT: u8 = 0x03;
+const TAG_VIDEO_CHUNK_FIN: u8 = 0x04;
 const TAG_CLOSE: u8 = 0xFF;
 
+const RELAY_VIDEO_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_CTRL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MEDIA_BYTES: usize = SCREEN_PACKET_LIMIT + 64;
+const TLS_BINDING_LABEL: &[u8] = b"tarodesk-auth/v2";
 
 #[derive(Debug)]
 pub enum MediaPacket {
@@ -37,21 +49,45 @@ pub enum MediaPacket {
     Audio(Vec<u8>),
 }
 
-/// Control-channel outbound sender (clonable / usable from single writer task).
-pub enum ControlSender {
-    Quic(SendStream),
-    Framed(mpsc::UnboundedSender<Vec<u8>>),
+enum FramedCtrlCmd {
+    Json(Vec<u8>),
+    Flush(oneshot::Sender<()>),
 }
+
+enum ControlSenderInner {
+    Quic(SendStream),
+    Framed(mpsc::UnboundedSender<FramedCtrlCmd>),
+}
+
+/// Control-channel outbound sender.
+pub struct ControlSender(ControlSenderInner);
 
 impl ControlSender {
     pub async fn send_json<T: Serialize>(&mut self, value: &T) -> Result<()> {
-        match self {
-            Self::Quic(s) => write_json_frame(s, value).await,
-            Self::Framed(tx) => {
+        match &mut self.0 {
+            ControlSenderInner::Quic(s) => write_json_frame(s, value).await,
+            ControlSenderInner::Framed(tx) => {
                 let bytes = serde_json::to_vec(value)?;
                 ensure!(bytes.len() <= MAX_CTRL_BYTES, "ctrl_frame_too_large");
-                tx.send(bytes)
+                tx.send(FramedCtrlCmd::Json(bytes))
                     .map_err(|_| anyhow::anyhow!("session_transport_closed"))
+            }
+        }
+    }
+
+    /// Ensure final control messages (e.g. `AuthDenied` / `SessionEnded`) are
+    /// flushed onto the underlying wire before tearing down the connection.
+    pub async fn flush_before_close(&mut self) {
+        match &mut self.0 {
+            ControlSenderInner::Quic(s) => {
+                let _ = s.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(250), s.stopped()).await;
+            }
+            ControlSenderInner::Framed(tx) => {
+                let (done_tx, done_rx) = oneshot::channel();
+                if tx.send(FramedCtrlCmd::Flush(done_tx)).is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), done_rx).await;
+                }
             }
         }
     }
@@ -93,9 +129,15 @@ pub enum MediaSender {
 }
 
 impl MediaSender {
-    pub fn send_video(&self, packet: Vec<u8>) {
+    /// Enqueue a video packet. Returns `true` if accepted onto the wire/queue,
+    /// `false` if dropped due to backpressure (caller must refund `FlightController`
+    /// credit and trigger an IDR keyframe for inter-frame codecs like H.264).
+    pub fn send_video(&self, packet: Vec<u8>) -> bool {
         match self {
             Self::Quic(conn) => {
+                if conn.close_reason().is_some() {
+                    return false;
+                }
                 let c = conn.clone();
                 tokio::spawn(async move {
                     if let Ok(mut uni) = c.open_uni().await {
@@ -104,17 +146,18 @@ impl MediaSender {
                         let _ = uni.finish();
                     }
                 });
+                true
             }
-            Self::Framed { video_tx, .. } => {
-                // Non-blocking: drop frame if the relay link is saturated so latency stays crisp.
-                let _ = video_tx.try_send(packet);
-            }
+            Self::Framed { video_tx, .. } => video_tx.try_send(packet).is_ok(),
         }
     }
 
-    pub fn send_audio(&self, packet: Vec<u8>) {
+    pub fn send_audio(&self, packet: Vec<u8>) -> bool {
         match self {
             Self::Quic(conn) => {
+                if conn.close_reason().is_some() {
+                    return false;
+                }
                 let mut dg = Vec::with_capacity(1 + packet.len());
                 dg.push(TAG_AUDIO_FRAME);
                 dg.extend_from_slice(&packet);
@@ -128,10 +171,9 @@ impl MediaSender {
                         }
                     });
                 }
+                true
             }
-            Self::Framed { audio_tx, .. } => {
-                let _ = audio_tx.try_send(packet);
-            }
+            Self::Framed { audio_tx, .. } => audio_tx.try_send(packet).is_ok(),
         }
     }
 }
@@ -194,15 +236,20 @@ pub struct SessionTransport {
     pub ctrl_rx: ControlReceiver,
     pub media_tx: MediaSender,
     pub media_rx: MediaReceiver,
+    /// 32-byte TLS 1.3 exported keying material (`tarodesk-auth/v2`) uniquely
+    /// identifying THIS exact cryptographic session (prevents Hello replay).
+    pub tls_binding: [u8; 32],
     pub closer: SessionCloser,
 }
 
 impl SessionTransport {
     /// Wrap an already-established QUIC connection & its primary control bi-stream.
     pub fn from_quic(conn: Connection, ctrl_send: SendStream, mut ctrl_recv: RecvStream) -> Self {
+        let mut tls_binding = [0u8; 32];
+        let _ = conn.export_keying_material(&mut tls_binding, TLS_BINDING_LABEL, b"");
+
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        // Cancel-safe JSON control reader task
         let (ctrl_in_tx, ctrl_in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let ctrl_reader = tokio::spawn(async move {
             while let Ok(raw) = read_raw_json_frame_quic(&mut ctrl_recv).await {
@@ -212,10 +259,11 @@ impl SessionTransport {
             }
         });
 
-        // Unified QUIC media reader (uni-streams + audio datagrams in one cancel-safe loop)
+        // Parallel QUIC uni-stream reader so packet loss on frame N never stalls frame N+1!
         let (media_in_tx, media_in_rx) = mpsc::channel::<MediaPacket>(16);
         let conn_media = conn.clone();
         let mut stop_media = stop_rx;
+        let stream_sem = Arc::new(Semaphore::new(16));
         let media_reader = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -227,36 +275,40 @@ impl SessionTransport {
                             }
                             Ok(_) => {}
                             Err(_) => {
-                                // Datagrams disabled or connection closed; rely on accept_uni exit.
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
                     res = conn_media.accept_uni() => {
                         let Ok(mut uni) = res else { break; };
-                        let mut tag = [0u8; 1];
-                        if uni.read_exact(&mut tag).await.is_err() {
-                            continue;
-                        }
-                        let Ok(packet) = read_binary_frame(&mut uni).await else {
-                            continue;
-                        };
-                        match tag[0] {
-                            TAG_VIDEO_FRAME => {
-                                let _ = media_in_tx.send(MediaPacket::Video(packet)).await;
+                        let Ok(permit) = stream_sem.clone().acquire_owned().await else { break; };
+                        let tx = media_in_tx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let mut tag = [0u8; 1];
+                            if uni.read_exact(&mut tag).await.is_err() {
+                                return;
                             }
-                            TAG_AUDIO_FRAME => {
-                                let _ = media_in_tx.try_send(MediaPacket::Audio(packet));
+                            let Ok(packet) = read_binary_frame(&mut uni).await else {
+                                return;
+                            };
+                            match tag[0] {
+                                TAG_VIDEO_FRAME => {
+                                    let _ = tx.send(MediaPacket::Video(packet)).await;
+                                }
+                                TAG_AUDIO_FRAME => {
+                                    let _ = tx.try_send(MediaPacket::Audio(packet));
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
+                        });
                     }
                 }
             }
         });
 
         Self {
-            ctrl_tx: ControlSender::Quic(ctrl_send),
+            ctrl_tx: ControlSender(ControlSenderInner::Quic(ctrl_send)),
             ctrl_rx: ControlReceiver {
                 rx: ctrl_in_rx,
                 reader_task: Some(ctrl_reader),
@@ -266,6 +318,7 @@ impl SessionTransport {
                 rx: media_in_rx,
                 reader_task: Some(media_reader),
             },
+            tls_binding,
             closer: SessionCloser {
                 quic: Some(conn),
                 stop_tx: Some(stop_tx),
@@ -274,9 +327,16 @@ impl SessionTransport {
         }
     }
 
-    /// Wrap any end-to-end encrypted `AsyncRead + AsyncWrite` stream (typically
-    /// `tokio_rustls::TlsStream`) with priority-multiplexed framing.
+    /// Wrap any end-to-end encrypted `AsyncRead + AsyncWrite` stream with
+    /// priority-multiplexed framing and 16 KiB mid-frame preemption for control/input.
     pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_stream_with_binding(stream, [0u8; 32])
+    }
+
+    pub fn from_stream_with_binding<S>(stream: S, tls_binding: [u8; 32]) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -284,36 +344,103 @@ impl SessionTransport {
         let (stop_tx, mut stop_rx_w) = watch::channel(false);
         let mut stop_rx_r = stop_tx.subscribe();
 
-        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<FramedCtrlCmd>();
         let (video_out_tx, mut video_out_rx) = mpsc::channel::<Vec<u8>>(4);
         let (audio_out_tx, mut audio_out_rx) = mpsc::channel::<Vec<u8>>(8);
 
         let writer = tokio::spawn(async move {
+            let mut audio_open = true;
+            let mut video_open = true;
             loop {
-                // Biased select ensures control messages & remote inputs ALWAYS preempt video!
                 tokio::select! {
                     biased;
                     _ = stop_rx_w.changed() => {
+                        // Drain any queued final control message (e.g. AuthDenied) before close
+                        while let Ok(cmd) = ctrl_out_rx.try_recv() {
+                            match cmd {
+                                FramedCtrlCmd::Json(b) => {
+                                    let _ = write_mux_frame(&mut wr, TAG_CTRL_JSON, &b).await;
+                                }
+                                FramedCtrlCmd::Flush(ack) => {
+                                    let _ = wr.flush().await;
+                                    let _ = ack.send(());
+                                }
+                            }
+                        }
                         let _ = write_mux_frame(&mut wr, TAG_CLOSE, &[]).await;
                         let _ = wr.shutdown().await;
                         break;
                     }
                     ctrl = ctrl_out_rx.recv() => {
-                        let Some(bytes) = ctrl else { break; };
-                        if write_mux_frame(&mut wr, TAG_CTRL_JSON, &bytes).await.is_err() {
-                            break;
+                        let Some(cmd) = ctrl else { break; };
+                        match cmd {
+                            FramedCtrlCmd::Json(bytes) => {
+                                if write_mux_frame(&mut wr, TAG_CTRL_JSON, &bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FramedCtrlCmd::Flush(ack) => {
+                                let _ = wr.flush().await;
+                                let _ = ack.send(());
+                            }
                         }
                     }
-                    audio = audio_out_rx.recv() => {
-                        let Some(bytes) = audio else { continue; };
+                    audio = audio_out_rx.recv(), if audio_open => {
+                        let Some(bytes) = audio else {
+                            audio_open = false;
+                            continue;
+                        };
                         if write_mux_frame(&mut wr, TAG_AUDIO_FRAME, &bytes).await.is_err() {
                             break;
                         }
                     }
-                    video = video_out_rx.recv() => {
-                        let Some(bytes) = video else { continue; };
-                        if write_mux_frame(&mut wr, TAG_VIDEO_FRAME, &bytes).await.is_err() {
-                            break;
+                    video = video_out_rx.recv(), if video_open => {
+                        let Some(bytes) = video else {
+                            video_open = false;
+                            continue;
+                        };
+                        if bytes.len() <= RELAY_VIDEO_CHUNK_BYTES {
+                            if write_mux_frame(&mut wr, TAG_VIDEO_FRAME, &bytes).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            // Slice large video frames into 16 KiB chunks and let control/input
+                            // messages preempt BETWEEN chunks (eliminates relay input jitter!).
+                            let mut offset = 0usize;
+                            let mut failed = false;
+                            while offset < bytes.len() {
+                                while let Ok(cmd) = ctrl_out_rx.try_recv() {
+                                    match cmd {
+                                        FramedCtrlCmd::Json(cb) => {
+                                            if write_mux_frame(&mut wr, TAG_CTRL_JSON, &cb).await.is_err() {
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                        FramedCtrlCmd::Flush(ack) => {
+                                            let _ = wr.flush().await;
+                                            let _ = ack.send(());
+                                        }
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                                let end = (offset + RELAY_VIDEO_CHUNK_BYTES).min(bytes.len());
+                                let tag = if end == bytes.len() {
+                                    TAG_VIDEO_CHUNK_FIN
+                                } else {
+                                    TAG_VIDEO_CHUNK_CONT
+                                };
+                                if write_mux_frame(&mut wr, tag, &bytes[offset..end]).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                                offset = end;
+                            }
+                            if failed {
+                                break;
+                            }
                         }
                     }
                 }
@@ -325,6 +452,7 @@ impl SessionTransport {
 
         let reader = tokio::spawn(async move {
             let mut hdr = [0u8; 5];
+            let mut video_accum: Vec<u8> = Vec::new();
             loop {
                 tokio::select! {
                     _ = stop_rx_r.changed() => break,
@@ -352,10 +480,23 @@ impl SessionTransport {
                                 }
                             }
                             TAG_VIDEO_FRAME => {
-                                // Prefer dropping oldest if decoder is temporarily backlogged?
-                                // Bounded send with short timeout prevents blocking control frames!
-                                if media_in_tx.try_send(MediaPacket::Video(buf)).is_err() {
-                                    // Drop single frame to keep control loop unblocked
+                                video_accum.clear();
+                                let _ = media_in_tx.try_send(MediaPacket::Video(buf));
+                            }
+                            TAG_VIDEO_CHUNK_CONT => {
+                                if video_accum.len() + buf.len() <= MAX_MEDIA_BYTES {
+                                    video_accum.extend_from_slice(&buf);
+                                } else {
+                                    video_accum.clear();
+                                }
+                            }
+                            TAG_VIDEO_CHUNK_FIN => {
+                                if video_accum.len() + buf.len() <= MAX_MEDIA_BYTES {
+                                    video_accum.extend_from_slice(&buf);
+                                    let full = std::mem::take(&mut video_accum);
+                                    let _ = media_in_tx.try_send(MediaPacket::Video(full));
+                                } else {
+                                    video_accum.clear();
                                 }
                             }
                             TAG_AUDIO_FRAME => {
@@ -369,7 +510,7 @@ impl SessionTransport {
         });
 
         Self {
-            ctrl_tx: ControlSender::Framed(ctrl_out_tx),
+            ctrl_tx: ControlSender(ControlSenderInner::Framed(ctrl_out_tx)),
             ctrl_rx: ControlReceiver {
                 rx: ctrl_in_rx,
                 reader_task: None,
@@ -382,6 +523,7 @@ impl SessionTransport {
                 rx: media_in_rx,
                 reader_task: None,
             },
+            tls_binding,
             closer: SessionCloser {
                 quic: None,
                 stop_tx: Some(stop_tx),
@@ -417,8 +559,7 @@ async fn write_mux_frame(
     Ok(())
 }
 
-/// Build an End-to-End TLS 1.3 server acceptor for relayed TaroDesk streams
-/// (used inside `tarobird-relay` mTLS tunnels and `tarodesk-relay` `AttachBridge`).
+/// Build an End-to-End TLS 1.3 server acceptor for relayed TaroDesk streams.
 pub fn build_e2e_tls_acceptor(identity: &TlsIdentity) -> Result<TlsAcceptor> {
     let provider = Arc::new(default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -429,7 +570,7 @@ pub fn build_e2e_tls_acceptor(identity: &TlsIdentity) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(tls)))
 }
 
-/// Perform an End-to-End TLS 1.3 server handshake on top of any relayed stream.
+/// Perform an End-to-End TLS 1.3 server handshake and export TLS 1.3 channel binding.
 pub async fn accept_e2e_tls<S>(stream: S, identity: &TlsIdentity) -> Result<SessionTransport>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -438,15 +579,16 @@ where
     let tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
         .await
         .context("e2e_tls_accept_timeout")??;
-    Ok(SessionTransport::from_stream(tls))
+    let mut binding = [0u8; 32];
+    let _ = tls
+        .get_ref()
+        .1
+        .export_keying_material(&mut binding, TLS_BINDING_LABEL, None);
+    Ok(SessionTransport::from_stream_with_binding(tls, binding))
 }
 
 /// Perform an End-to-End TLS 1.3 client handshake with SNI (`server_name`) and
-/// optional SHA-256 certificate pinning on top of a TCP or relayed stream.
-///
-/// When connecting through `cloveric/tarobird-relay`, `server_name` MUST match
-/// `relay.json`'s `serverName` so the relay can route by TLS ClientHello SNI
-/// without ever decrypting the stream.
+/// optional SHA-256 certificate pinning, exporting matching TLS 1.3 channel binding.
 pub async fn connect_e2e_tls<S>(
     stream: S,
     server_name: &str,
@@ -470,7 +612,14 @@ where
     let tls_stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, stream))
         .await
         .context("e2e_tls_connect_timeout")??;
-    Ok(SessionTransport::from_stream(tls_stream))
+    let mut binding = [0u8; 32];
+    let _ = tls_stream
+        .get_ref()
+        .1
+        .export_keying_material(&mut binding, TLS_BINDING_LABEL, None);
+    Ok(SessionTransport::from_stream_with_binding(
+        tls_stream, binding,
+    ))
 }
 
 #[cfg(test)]
@@ -479,7 +628,7 @@ mod tests {
     use tarodesk_protocol::ControlMessage;
 
     #[tokio::test]
-    async fn e2e_tls_multiplexed_transport_roundtrips_control_and_media() {
+    async fn e2e_tls_multiplexed_transport_roundtrips_control_chunked_video_and_binding() {
         let id = TlsIdentity::generate("relay.tarodesk.test").unwrap();
         let fp = id.sha256_fingerprint.clone();
         let (a, b) = tokio::io::duplex(256 * 1024);
@@ -488,10 +637,13 @@ mod tests {
             let mut tr = accept_e2e_tls(a, &id).await.unwrap();
             let msg: ControlMessage = tr.ctrl_rx.recv_json().await.unwrap();
             assert!(matches!(msg, ControlMessage::Ping { client_ms: 4242 }));
-            tr.media_tx.send_video(vec![0xAA; 1024]);
-            tr.media_tx.send_audio(vec![0xBB; 128]);
+            // Send a 48 KiB video frame (exercises 16 KiB mid-frame preemption chunking!)
+            assert!(tr.media_tx.send_video(vec![0xAA; 48 * 1024]));
+            assert!(tr.media_tx.send_audio(vec![0xBB; 128]));
+            let binding = tr.tls_binding;
             tokio::time::sleep(Duration::from_millis(80)).await;
             tr.closer.close();
+            binding
         });
 
         let mut cli = connect_e2e_tls(b, "relay.tarodesk.test", Some(fp))
@@ -507,7 +659,7 @@ mod tests {
         for _ in 0..2 {
             match cli.media_rx.recv().await.unwrap() {
                 MediaPacket::Video(v) => {
-                    assert_eq!(v.len(), 1024);
+                    assert_eq!(v.len(), 48 * 1024);
                     got_v = true;
                 }
                 MediaPacket::Audio(a) => {
@@ -517,7 +669,10 @@ mod tests {
             }
         }
         assert!(got_v && got_a);
+        let cli_binding = cli.tls_binding;
         cli.closer.close();
-        srv.await.unwrap();
+        let srv_binding = srv.await.unwrap();
+        assert_eq!(cli_binding, srv_binding);
+        assert_ne!(cli_binding, [0u8; 32]);
     }
 }

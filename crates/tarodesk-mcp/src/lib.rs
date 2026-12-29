@@ -182,12 +182,45 @@ async fn handle_tool_call(
     name: &str,
     args: Value,
 ) -> Value {
+    if !matches!(name, "tarodesk_list_saved_devices" | "tarodesk_disconnect")
+        && !store.config.security.mcp_enabled
+    {
+        return json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "MCP remote control is disabled. Enable Settings -> AI / MCP (security.mcp_enabled = true) to authorize AI agent control."
+            }]
+        });
+    }
+
     match name {
         "tarodesk_list_saved_devices" => {
+            let redacted_devices: Vec<Value> = store
+                .config
+                .saved_devices
+                .iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "target": d.target,
+                        "device_id": d.device_id,
+                        "platform": d.platform,
+                        "favorite": d.favorite,
+                        "tags": d.tags,
+                        "last_connected_ms": d.last_connected_ms,
+                        "preferred_quality": d.preferred_quality,
+                        "has_saved_access_code": d.access_code.is_some(),
+                        "notes": d.notes,
+                    })
+                })
+                .collect();
             let text = serde_json::to_string_pretty(&json!({
                 "local_device_id": store.identity.formatted_id(),
                 "local_name": store.config.device_name,
-                "saved_devices": store.config.saved_devices,
+                "mcp_enabled": store.config.security.mcp_enabled,
+                "saved_devices": redacted_devices,
                 "active_sessions": sessions.keys().collect::<Vec<_>>(),
             }))
             .unwrap_or_default();
@@ -272,7 +305,7 @@ async fn handle_tool_call(
                 return json!({ "isError": true, "content": [{ "type": "text", "text": "no frame received yet" }] });
             };
             if let Some(img) =
-                ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.data)
+                ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.data.clone())
             {
                 let mut png_bytes = Cursor::new(Vec::new());
                 if img
@@ -385,7 +418,20 @@ mod tests {
 
         let tmp =
             std::env::temp_dir().join(format!("tarodesk-mcp-test-{}.toml", std::process::id()));
-        let store = ConfigStore::load_from(&tmp).unwrap();
+        let mut store = ConfigStore::load_from(&tmp).unwrap();
+        store.config.saved_devices.push(tarodesk_core::SavedDevice {
+            id: "dev-1".into(),
+            name: "Studio Mac".into(),
+            target: "10.0.0.5:47820".into(),
+            device_id: Some("123456789".into()),
+            platform: tarodesk_protocol::TargetPlatform::Macos,
+            favorite: true,
+            tags: vec![],
+            last_connected_ms: 0,
+            preferred_quality: tarodesk_protocol::QualityPreset::Balanced,
+            access_code: Some("999888".into()),
+            notes: String::new(),
+        });
         let mut sessions = HashMap::new();
         let out = handle_tool_call(
             &store,
@@ -395,8 +441,23 @@ mod tests {
         )
         .await;
         let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("999888"),
+            "saved access codes must NEVER leak through MCP device listing"
+        );
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["local_device_id"], store.identity.formatted_id());
+        assert_eq!(parsed["saved_devices"][0]["has_saved_access_code"], true);
+
+        // Mutating/connect tools must be rejected while security.mcp_enabled == false
+        let denied = handle_tool_call(
+            &store,
+            &mut sessions,
+            "tarodesk_connect",
+            json!({ "target": "127.0.0.1:47820" }),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -31,14 +31,15 @@
   - **本机防抢占保护（Local-Takeover Guard）**：通过系统级事件监听与专属事件源标签，一旦被控电脑本机有人移动鼠标或敲击键盘，立即释放所有按下按键并自动交还控制权。
   - **防卡键崩溃恢复日志（Held-Key Journal）**：追加式按键状态日志，异常断线或进程崩溃后绝不残留卡死的 `Ctrl`/`Cmd`/`Shift` 或鼠标按键。
   - **跨平台智能键位与快捷键面板**：支持 macOS ↔ Windows/Linux 智能 `⌘ ↔ Ctrl` 映射或物理键位模式，内置按目标系统自动适配的快捷键菜单（`⌘Tab`、`⌘Space`、`Alt+Tab`、`Win`、`Super` 等）以及小数累加平滑滚轮。
-  - **自适应画质档位与流控**：内置 `流畅 720p` / `均衡 1080p` / `超清 QHD` / `锐利 3K` / `极清 4K` 5 档画质、动态在途帧窗口（`3..16`，拥塞自动降档 `3→2→1` 杜绝缓冲膨胀）与实时性能 HUD（FPS、端到端延迟与 p95、RTT、码率、丢帧/跳帧、链路类型）。
+  - **自适应画质档位与流控**：内置 `流畅 720p` / `均衡 1080p` / `超清 QHD` / `锐利 3K` / `极清 4K` 5 档画质、动态在途帧窗口（`3..16`，拥塞自动降档 `3→2→1`、按流代际校验 ACK、尾帧保底不卡旧图、超时指数自恢复）、`LanGuard` 动态码率与分辨率阶梯降档，以及实时性能 HUD（FPS、端到端延迟与 p95、RTT、码率、丢帧/跳帧、链路类型）。
 - **双引擎视频编码**：
+  - **异步 VideoToolbox 硬件 H.264**：macOS 纯 Rust FFI 异步零 B 帧低延迟硬件编解码（macOS↔macOS 默认自动协商启用，支持实时动态调码率，拖动与滚动丝滑流畅）。
   - **TaroTile 4:4:4 无损文字编码**：64×64 脏块哈希 + LZ4 高速压缩，代码/终端/中文文字无色度抽样模糊，静止画面接近零带宽占用。
-  - **VideoToolbox 硬件 H.264**：macOS 纯 Rust FFI 直调硬件编码/解码，零 B 帧低延迟实时模式。
-- **原生支持 TaroBird Relay（mTLS 反向隧道）+ QUIC 直连**：
-  - **直接接入你已部署在 VPS 上的 [`cloveric/tarobird-relay`](https://github.com/cloveric/tarobird-relay)**！原生实现 `tarocub-relay-control-v4`、预热连接池 `pool-v1`、按需数据隧道 `data-v1` 及 TLS ClientHello SNI 零解密透传，外网通过 `tarobird://relay.example.com:443` 即可端到端 TLS 1.3 加密直通被控端。
+- **原生支持 TaroBird Relay（mTLS 反向隧道 + TURN UDP）+ QUIC 直连**：
+  - **直接接入你已部署在 VPS 上的 [`cloveric/tarobird-relay`](https://github.com/cloveric/tarobird-relay)**！原生实现 `tarocub-relay-control-v4`、预热连接池 `pool-v1`、按需数据隧道 `data-v1`、TLS ClientHello SNI 零解密透传（`tarobird://relay.example.com:443`）以及 `screenUdp` TURN `ChannelData` 上的 QUIC-over-UDP 通道，中转全程不解密。
   - 局域网免配置**自动发现** + **Tailscale (`100.64.0.0/10`)** 自动识别 + 一键生成**连接二维码与 `tarobird://` / `tarodesk://` 链接**。
-  - 直连使用每帧独立 QUIC 单向流；中转模式采用端到端 TLS 1.3 优先级复用（键鼠与控制永远抢占视频帧，慢网自动丢弃积压旧帧不卡顿）。
+  - 直连使用并行 QUIC 单向流（单帧丢包不阻塞下一帧）；TCP 中转采用 16 KiB 帧内切片复用，键鼠控制消息可在视频大帧中途立即插队。
+  - **零信任双向认证与安全加固**：TLS 1.3 密钥绑定（`export_keying_material`）+ 双向 Ed25519 挑战签名（防重放与模式篡改）、按 IP 暴破限流与访问码自动轮换、全局互斥控制权租约、`0600` 原子配置落盘，以及默认关闭的 PTY 终端与 MCP 授权开关。
   - 自带 `tarodesk-relay` 服务端同时支持 `--tarobird-config relay.json`（与 `tarobird-relay` 完全兼容的 mTLS 模式）以及零配置 9 位设备 ID NAT-to-NAT 加密桥接与 STUN/UDP。
 - **超越传统桌面远控的现代效率工具**：
   - **多机屏幕墙（Screen Wall）**：`1×1` / `2×2` / `3×3` 实时预览多台远程电脑画面，一键点击放大接管。

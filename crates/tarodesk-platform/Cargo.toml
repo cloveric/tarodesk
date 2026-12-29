@@ -10,11 +10,13 @@ description = "Pure Rust cross-platform capture, input injection, local-takeover
 anyhow.workspace = true
 arboard.workspace = true
 cpal.workspace = true
-libc.workspace = true
 serde.workspace = true
 tarodesk-protocol.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

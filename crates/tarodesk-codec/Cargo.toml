@@ -10,4 +10,6 @@ description = "Hybrid 4:4:4 dirty-tile LZ4 codec and native hardware H.264 (Vide
 anyhow.workspace = true
 lz4_flex.workspace = true
 tarodesk-protocol.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 tracing.workspace = true

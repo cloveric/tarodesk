@@ -67,8 +67,8 @@ enum Commands {
         /// Path to `tarobird-relay` Host client private key PEM (`client.key`).
         #[arg(long)]
         tarobird_key: Option<PathBuf>,
-        /// Allow synthetic test surface fallback when no physical display is attached.
-        #[arg(long, default_value_t = true)]
+        /// Allow synthetic test surface fallback when no physical display is attached (CI / headless tests only).
+        #[arg(long, default_value_t = false)]
         synthetic_fallback: bool,
     },
     /// Open the GUI directly connected to a remote target (`ip:port` or 9-digit Device ID).
@@ -127,7 +127,7 @@ fn main() -> Result<()> {
                 store.identity.clone(),
                 store.pkcs8.clone(),
                 store.config.clone(),
-                true,
+                false,
             ));
             host.set_trusted_device_callback(trusted_tx);
             {
@@ -154,7 +154,7 @@ fn main() -> Result<()> {
                 store.identity.clone(),
                 store.pkcs8.clone(),
                 store.config.clone(),
-                true,
+                false,
             ));
             host.set_trusted_device_callback(trusted_tx);
             {
@@ -368,7 +368,7 @@ fn main() -> Result<()> {
                         let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
                             frame.width,
                             frame.height,
-                            frame.data,
+                            frame.data.clone(),
                         )
                         .ok_or_else(|| anyhow::anyhow!("invalid_frame_buffer"))?;
                         img.save(&output)?;

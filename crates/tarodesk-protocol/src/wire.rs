@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const SCREEN_HEADER_BYTES: usize = 32;
-pub const SCREEN_PACKET_LIMIT: usize = 4 * 1024 * 1024;
+pub const SCREEN_PACKET_LIMIT: usize = 12 * 1024 * 1024;
 pub const SCREEN_MAX_EDGE: u16 = 4096;
 pub const SCREEN_MAX_PIXELS: u64 = 4096 * 2304;
 

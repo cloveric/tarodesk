@@ -81,9 +81,13 @@ struct SessionUi {
     terminal_input: String,
     text_send_buf: String,
     last_sent_mods: (bool, bool, bool, bool),
+    last_click: Option<(MouseButton, std::time::Instant, egui::Pos2, u8)>,
+    dragging_buttons: Vec<MouseButton>,
+    was_focused: bool,
 }
 
 pub struct TaroDeskGui {
+    egui_ctx: egui::Context,
     rt: Handle,
     store: ConfigStore,
     host: Arc<HostService>,
@@ -139,6 +143,7 @@ impl TaroDeskGui {
 
         let snap = host.snapshot();
         let mut gui = Self {
+            egui_ctx: cc.egui_ctx.clone(),
             rt,
             store,
             host,
@@ -193,6 +198,8 @@ impl TaroDeskGui {
             self.store.pkcs8.clone(),
             opts.clone(),
         );
+        let ctx_cb = self.egui_ctx.clone();
+        session.set_repaint_callback(Arc::new(move || ctx_cb.request_repaint()));
         let id = session.id;
         let sub_view = match opts.mode {
             SessionMode::FilesOnly => SessionSubView::Files,
@@ -215,6 +222,9 @@ impl TaroDeskGui {
             terminal_input: String::new(),
             text_send_buf: String::new(),
             last_sent_mods: (false, false, false, false),
+            last_click: None,
+            dragging_buttons: Vec::new(),
+            was_focused: true,
         });
 
         self.store.upsert_saved_device(SavedDevice {
@@ -407,12 +417,9 @@ impl eframe::App for TaroDeskGui {
         let pal = apply_theme(ctx, self.store.config.theme);
         let zh = self.zh();
 
-        // Repaint smoothly while live video sessions are open or approvals are pending
-        if !self.sessions.is_empty() || !self.cached_host_snapshot.pending_approvals.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
+        // Event-driven video repaints are pushed immediately via `set_repaint_callback`;
+        // keep a lightweight 250ms housekeeping tick for approvals, host snapshot, and toasts.
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
         // Left navigation rail
         egui::SidePanel::left("tarodesk-rail")
@@ -1711,6 +1718,13 @@ impl TaroDeskGui {
                             pal.accent,
                             pal.accent_soft,
                         );
+                        let live_stats = format!(
+                            "{} fps · {} ms · {}",
+                            snap.metrics.fps,
+                            snap.metrics.latency_ms.or(snap.metrics.rtt_ms).unwrap_or(0),
+                            format_bitrate(snap.metrics.bitrate_kbps)
+                        );
+                        pill_badge(ui, &live_stats, pal.success, pal.success_soft);
 
                         // Control / View Only toggle
                         if snap.controlling {
@@ -1866,9 +1880,9 @@ impl TaroDeskGui {
                             }
                         });
 
-                        // Audio / Clipboard / Privacy / HUD / Fit / Fullscreen / Screenshot / Disconnect
+                        // Audio Input / Clipboard / Privacy (only when OS supports it) / HUD / Fit / Fullscreen / Shot
                         if ui
-                            .selectable_label(snap.audio_active, tr(zh, "声音", "Audio"))
+                            .selectable_label(snap.audio_active, tr(zh, "音频输入", "Audio In"))
                             .clicked()
                         {
                             sess_ui.session.set_audio(!snap.audio_active);
@@ -1880,9 +1894,13 @@ impl TaroDeskGui {
                             let mut st = sess_ui.session.state.lock().unwrap();
                             st.clipboard_sync = !st.clipboard_sync;
                         }
-                        if ui
-                            .selectable_label(snap.privacy_active, tr(zh, "隐私屏", "Privacy"))
-                            .clicked()
+                        if snap
+                            .capabilities
+                            .as_ref()
+                            .is_some_and(|c| c.privacy_mode_supported)
+                            && ui
+                                .selectable_label(snap.privacy_active, tr(zh, "隐私屏", "Privacy"))
+                                .clicked()
                         {
                             sess_ui.session.set_privacy_mode(!snap.privacy_active);
                         }
@@ -2241,7 +2259,7 @@ impl TaroDeskGui {
                         dirty |= ui.checkbox(&mut sec.allow_control, tr(zh, "键鼠控制", "Mouse & Keyboard")).changed();
                         dirty |= ui.checkbox(&mut sec.allow_clipboard, tr(zh, "剪贴板同步", "Clipboard Sync")).changed();
                         dirty |= ui.checkbox(&mut sec.allow_file_transfer, tr(zh, "文件传输", "File Transfer")).changed();
-                        dirty |= ui.checkbox(&mut sec.allow_audio, tr(zh, "系统声音共享", "System Audio")).changed();
+                        dirty |= ui.checkbox(&mut sec.allow_audio, tr(zh, "音频输入共享 (麦克风/回环)", "Audio Input (Mic / Loopback)")).changed();
                         dirty |= ui.checkbox(&mut sec.allow_terminal, tr(zh, "远程终端 PTY", "Remote Terminal")).changed();
                     });
                 });
@@ -2783,7 +2801,7 @@ fn render_desktop_canvas(
         ctx.set_cursor_icon(cursor_shape_to_egui(snap.cursor_shape));
     }
 
-    // Forward mouse / wheel / keyboard input when controlling
+    // Forward mouse / wheel / keyboard / copy-cut-paste input when controlling
     if snap.controlling && image_rect.width() > 1.0 && image_rect.height() > 1.0 {
         let to_norm = |pos: egui::Pos2| -> Option<(f64, f64)> {
             if !image_rect.contains(pos) {
@@ -2793,6 +2811,11 @@ fn render_desktop_canvas(
             let ny = ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64;
             Some((nx, ny))
         };
+        let to_norm_clamped = |pos: egui::Pos2| -> (f64, f64) {
+            let nx = ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0) as f64;
+            let ny = ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64;
+            (nx, ny)
+        };
 
         let target_os = snap
             .capabilities
@@ -2800,54 +2823,175 @@ fn render_desktop_canvas(
             .map(|c| c.platform)
             .unwrap_or(TargetPlatform::Macos);
 
-        ctx.input(|input| {
-            // Pointer move
-            if resp.hovered() {
-                if let Some(pos) = input.pointer.hover_pos()
-                    && input.pointer.delta() != Vec2::ZERO
-                    && let Some((nx, ny)) = to_norm(pos)
-                {
-                    sess_ui.session.send_input(InputEvent::MouseMove { nx, ny });
-                }
-                // Wheel scrolling
-                let scroll = input.smooth_scroll_delta;
-                if (scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1)
-                    && let Some(pos) = input.pointer.hover_pos()
-                    && let Some((nx, ny)) = to_norm(pos)
-                {
-                    sess_ui.session.send_input(InputEvent::MouseWheel {
-                        nx,
-                        ny,
-                        dx: -scroll.x as f64,
-                        dy: -scroll.y as f64,
+        let release_held_inputs = |sess_ui: &mut SessionUi| {
+            let prev = sess_ui.last_sent_mods;
+            for (held, raw_code) in [
+                (prev.0, KeyCode::ControlLeft),
+                (prev.1, KeyCode::AltLeft),
+                (prev.2, KeyCode::ShiftLeft),
+                (prev.3, KeyCode::MetaLeft),
+            ] {
+                if held {
+                    let mapped = raw_code.map_for_target(
+                        ControllerPlatform::current(),
+                        target_os,
+                        modifier_mode,
+                    );
+                    sess_ui.session.send_input(InputEvent::Key {
+                        code: mapped,
+                        down: false,
+                        repeat: false,
                     });
                 }
             }
+            sess_ui.last_sent_mods = (false, false, false, false);
+            for btn in sess_ui.dragging_buttons.drain(..) {
+                sess_ui.session.send_input(InputEvent::MouseButton {
+                    nx: 0.5,
+                    ny: 0.5,
+                    button: btn,
+                    down: false,
+                    clicks: 1,
+                });
+            }
+        };
 
-            // Mouse buttons + Keyboard events
+        ctx.input(|input| {
+            // Release stuck modifiers & mouse buttons immediately on window focus loss!
+            if sess_ui.was_focused && !input.focused {
+                release_held_inputs(sess_ui);
+            }
+            sess_ui.was_focused = input.focused;
+
+            // Pointer move (also continue reporting while dragging even near canvas edges)
+            if (resp.hovered() || !sess_ui.dragging_buttons.is_empty())
+                && let Some(pos) = input.pointer.latest_pos()
+                && input.pointer.delta() != Vec2::ZERO
+            {
+                let norm = if !sess_ui.dragging_buttons.is_empty() {
+                    Some(to_norm_clamped(pos))
+                } else {
+                    to_norm(pos)
+                };
+                if let Some((nx, ny)) = norm {
+                    sess_ui.session.send_input(InputEvent::MouseMove { nx, ny });
+                }
+            }
+
+            // Mouse buttons, raw wheel, Copy/Cut/Paste, and Keyboard events
             for ev in &input.events {
                 match ev {
+                    egui::Event::MouseWheel { unit, delta, .. } if resp.hovered() => {
+                        if let Some(pos) = input.pointer.hover_pos()
+                            && let Some((nx, ny)) = to_norm(pos)
+                        {
+                            let scale = match unit {
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Line => 36.0,
+                                egui::MouseWheelUnit::Page => 240.0,
+                            };
+                            let dx = -(delta.x * scale) as f64;
+                            let dy = -(delta.y * scale) as f64;
+                            if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                                sess_ui.session.send_input(InputEvent::MouseWheel {
+                                    nx,
+                                    ny,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                        }
+                    }
                     egui::Event::PointerButton {
                         pos,
                         button,
                         pressed,
                         ..
                     } => {
-                        if let Some((nx, ny)) = to_norm(*pos) {
-                            let btn = match button {
-                                egui::PointerButton::Primary => MouseButton::Left,
-                                egui::PointerButton::Secondary => MouseButton::Right,
-                                egui::PointerButton::Middle => MouseButton::Middle,
-                                _ => continue,
-                            };
+                        let btn = match button {
+                            egui::PointerButton::Primary => MouseButton::Left,
+                            egui::PointerButton::Secondary => MouseButton::Right,
+                            egui::PointerButton::Middle => MouseButton::Middle,
+                            _ => continue,
+                        };
+                        if *pressed {
+                            if let Some((nx, ny)) = to_norm(*pos) {
+                                let now = std::time::Instant::now();
+                                let clicks = match sess_ui.last_click {
+                                    Some((prev_btn, prev_t, prev_pos, prev_cnt))
+                                        if prev_btn == btn
+                                            && now.duration_since(prev_t)
+                                                <= std::time::Duration::from_millis(450)
+                                            && prev_pos.distance(*pos) <= 6.0 =>
+                                    {
+                                        (prev_cnt % 3) + 1
+                                    }
+                                    _ => 1,
+                                };
+                                sess_ui.last_click = Some((btn, now, *pos, clicks));
+                                if !sess_ui.dragging_buttons.contains(&btn) {
+                                    sess_ui.dragging_buttons.push(btn);
+                                }
+                                sess_ui.session.send_input(InputEvent::MouseButton {
+                                    nx,
+                                    ny,
+                                    button: btn,
+                                    down: true,
+                                    clicks,
+                                });
+                            }
+                        } else if let Some((nx, ny)) = to_norm(*pos).or_else(|| {
+                            sess_ui
+                                .dragging_buttons
+                                .contains(&btn)
+                                .then(|| to_norm_clamped(*pos))
+                        }) {
+                            let clicks = sess_ui
+                                .last_click
+                                .filter(|(b, _, _, _)| *b == btn)
+                                .map(|(_, _, _, c)| c)
+                                .unwrap_or(1);
+                            sess_ui.dragging_buttons.retain(|b| *b != btn);
                             sess_ui.session.send_input(InputEvent::MouseButton {
                                 nx,
                                 ny,
                                 button: btn,
-                                down: *pressed,
-                                clicks: 1,
+                                down: false,
+                                clicks,
                             });
                         }
+                    }
+                    // egui intercepts Cmd/Ctrl + C/X/V into semantic Copy/Cut/Paste events
+                    // instead of Event::Key — forward them directly as mapped remote shortcuts!
+                    egui::Event::Copy if resp.hovered() => {
+                        let mod_key = if target_os == TargetPlatform::Macos {
+                            KeyCode::MetaLeft
+                        } else {
+                            KeyCode::ControlLeft
+                        };
+                        sess_ui.session.send_input(InputEvent::Shortcut {
+                            codes: vec![mod_key, KeyCode::KeyC],
+                        });
+                    }
+                    egui::Event::Cut if resp.hovered() => {
+                        let mod_key = if target_os == TargetPlatform::Macos {
+                            KeyCode::MetaLeft
+                        } else {
+                            KeyCode::ControlLeft
+                        };
+                        sess_ui.session.send_input(InputEvent::Shortcut {
+                            codes: vec![mod_key, KeyCode::KeyX],
+                        });
+                    }
+                    egui::Event::Paste(_) if resp.hovered() => {
+                        let mod_key = if target_os == TargetPlatform::Macos {
+                            KeyCode::MetaLeft
+                        } else {
+                            KeyCode::ControlLeft
+                        };
+                        sess_ui.session.send_input(InputEvent::Shortcut {
+                            codes: vec![mod_key, KeyCode::KeyV],
+                        });
                     }
                     egui::Event::Key {
                         key,

@@ -373,7 +373,7 @@ pub fn monitor_start() -> Result<()> {
 
 pub fn monitor_poll() -> TakeoverPoll {
     TakeoverPoll {
-        alive: true,
+        alive: false,
         failed: false,
         foreign_events: 0,
         interrupted: 0,
@@ -409,15 +409,27 @@ impl WinScreenCapturer {
 
 impl ScreenCapturer for WinScreenCapturer {
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>> {
+        if self.width <= 0 || self.height <= 0 {
+            bail!("win_invalid_capture_size");
+        }
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 bail!("win_getdc_failed");
             }
             let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                bail!("win_compatible_dc_failed");
+            }
             let bmp = CreateCompatibleBitmap(screen_dc, self.width, self.height);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                bail!("win_compatible_bitmap_failed");
+            }
             let old = SelectObject(mem_dc, bmp.into());
-            let _ = BitBlt(
+            let blt_ok = BitBlt(
                 mem_dc,
                 0,
                 0,
@@ -427,7 +439,16 @@ impl ScreenCapturer for WinScreenCapturer {
                 self.x,
                 self.y,
                 SRCCOPY,
-            );
+            )
+            .is_ok();
+            // MSDN requires deselecting the bitmap from the DC before calling GetDIBits.
+            SelectObject(mem_dc, old);
+            if !blt_ok {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                bail!("win_bitblt_failed");
+            }
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -440,8 +461,8 @@ impl ScreenCapturer for WinScreenCapturer {
                 },
                 ..Default::default()
             };
-            let mut bgra = vec![0u8; (self.width * self.height * 4) as usize];
-            GetDIBits(
+            let mut bgra = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
+            let lines = GetDIBits(
                 mem_dc,
                 bmp,
                 0,
@@ -450,10 +471,12 @@ impl ScreenCapturer for WinScreenCapturer {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            SelectObject(mem_dc, old);
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
+            if lines == 0 {
+                bail!("win_getdibits_failed");
+            }
             for px in bgra.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
                 px[3] = 255;
