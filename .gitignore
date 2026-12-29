@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.pem
+*.key
+*.crt
+config.local.toml
+data/
+.env

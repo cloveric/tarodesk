@@ -1,0 +1,13 @@
+[package]
+name = "tarodesk-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hybrid 4:4:4 dirty-tile LZ4 codec and native hardware H.264 (VideoToolbox) encoder/decoder for TaroDesk"
+
+[dependencies]
+anyhow.workspace = true
+lz4_flex.workspace = true
+tarodesk-protocol.workspace = true
+tracing.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "tarodesk-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wire protocol, quality profiles, key mapping, geometry, pacing, and telemetry extracted from TaroBird"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

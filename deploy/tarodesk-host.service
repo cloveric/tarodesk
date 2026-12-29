@@ -1,0 +1,14 @@
+[Unit]
+Description=TaroDesk Headless Remote Desktop Host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tarodesk host --port 47820
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,33 @@
+[package]
+name = "tarodesk-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TaroDesk — Pure Rust native remote desktop GUI, host daemon, CLI, diagnostics, and MCP server"
+
+[[bin]]
+name = "tarodesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+directories.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tarodesk-codec.workspace = true
+tarodesk-core.workspace = true
+tarodesk-mcp.workspace = true
+tarodesk-platform.workspace = true
+tarodesk-protocol.workspace = true
+tarodesk-transport.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

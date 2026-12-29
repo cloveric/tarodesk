@@ -1,0 +1,19 @@
+[Unit]
+Description=TaroDesk Self-Hosted Rendezvous & STUN/UDP Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tarodesk-relay --listen 0.0.0.0:7443 --udp-listen 0.0.0.0:7443 --health-port 8080
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65536
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+[package]
+name = "tarodesk-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TaroDesk host daemon, multi-session controller, file transfer, terminal, security policy, and address book"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+directories.workspace = true
+image.workspace = true
+quinn.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tarodesk-codec.workspace = true
+tarodesk-platform.workspace = true
+tarodesk-protocol.workspace = true
+tarodesk-transport.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tarodesk-relay = { path = "../tarodesk-relay" }
