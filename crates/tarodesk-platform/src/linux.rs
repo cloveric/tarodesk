@@ -310,9 +310,15 @@ pub struct LinuxScreenCapturer {
 
 impl LinuxScreenCapturer {
     pub fn new(display: &DisplayInfo) -> Result<Self> {
-        if is_wayland() || x11().is_none() {
+        if is_wayland() {
             bail!("x11_capture_unavailable");
         }
+        let f = x11().ok_or_else(|| anyhow::anyhow!("x11_capture_unavailable"))?;
+        let dpy = unsafe { (f.open_display)(null()) };
+        if dpy.is_null() {
+            bail!("x11_open_display_failed");
+        }
+        unsafe { (f.close_display)(dpy) };
         Ok(Self {
             x: display.x,
             y: display.y,

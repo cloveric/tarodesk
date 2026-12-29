@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use tarodesk_protocol::{DisplayInfo, TargetPlatform};
-use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
@@ -29,6 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use windows::core::BOOL;
 
 const EXTENDED: u16 = 0x100;
 const MODIFIER_KEYS: [u16; 8] = [
@@ -390,6 +391,13 @@ pub struct WinScreenCapturer {
 
 impl WinScreenCapturer {
     pub fn new(display: &DisplayInfo, _width: u32, _height: u32) -> Result<Self> {
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                bail!("win_getdc_unavailable");
+            }
+            let _ = ReleaseDC(None, screen_dc);
+        }
         Ok(Self {
             x: display.x,
             y: display.y,
@@ -450,7 +458,6 @@ impl ScreenCapturer for WinScreenCapturer {
                 px.swap(0, 2);
                 px[3] = 255;
             }
-            let _ = POINT::default();
             Ok(Some(CapturedFrame {
                 width: self.width as u32,
                 height: self.height as u32,
